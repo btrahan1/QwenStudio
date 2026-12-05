@@ -221,7 +221,12 @@ public sealed class AstService
                 var match = Regex.Match(line, @"^(export\s+)?(const|let|var)\s+\w+\s*=\s*(async\s*)?\(.*?\)");
                 sb.AppendLine((match.Success ? match.Value : line) + " => { ... }");
             }
-            else if (Regex.IsMatch(line, @"^\w+\s*\(.*?\)\s*\{") && !line.StartsWith("if") && !line.StartsWith("for") && !line.StartsWith("catch"))
+            else if (Regex.IsMatch(line, @"^(export\s+)?(const|let|var)\s+\w+\s*=\s*\{"))
+            {
+                sb.AppendLine(line.TrimEnd('{').Trim() + " { ... }");
+            }
+            else if (Regex.IsMatch(line, @"^\w+\s*\(.*?\)\s*\{") &&
+                     !Regex.IsMatch(line, @"^(if|for|while|switch|catch)\b"))
             {
                 sb.AppendLine("  " + line.TrimEnd('{').Trim() + " { ... }");
             }

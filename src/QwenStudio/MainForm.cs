@@ -154,6 +154,50 @@ public sealed class MainForm : Form
                     PickWorkspaceFolder();
                     break;
 
+                case "newProject":
+                    var projName = json?["name"]?.GetValue<string>()?.Trim();
+                    var parentDir = json?["parentDir"]?.GetValue<string>()?.Trim();
+                    if (string.IsNullOrWhiteSpace(parentDir) || !Directory.Exists(parentDir))
+                    {
+                        parentDir = @"C:\Projects";
+                    }
+                    if (!Directory.Exists(parentDir))
+                    {
+                        try { Directory.CreateDirectory(parentDir); } catch { }
+                    }
+                    if (!string.IsNullOrWhiteSpace(projName))
+                    {
+                        foreach (var c in Path.GetInvalidFileNameChars())
+                        {
+                            projName = projName.Replace(c, '_');
+                        }
+                        var newPath = Path.Combine(parentDir, projName);
+                        if (!Directory.Exists(newPath))
+                        {
+                            Directory.CreateDirectory(newPath);
+                        }
+                        SetWorkspace(newPath);
+                        StopActiveQwenProcess();
+                        _nativeAgentEngine?.ClearSession(_currentWorkspace);
+                        _currentSessionId = null;
+                        _settings.LastSessionId = null;
+                        SaveSettings(_settings);
+                        PostToUi(new { type = "chatCleared", sessionId = (string?)null });
+                    }
+                    break;
+
+                case "pickNewProjectParent":
+                    using (var parentDialog = new FolderBrowserDialog())
+                    {
+                        parentDialog.SelectedPath = Directory.Exists(@"C:\Projects") ? @"C:\Projects" : _currentWorkspace;
+                        parentDialog.Description = "Select Parent Directory for New Projects";
+                        if (parentDialog.ShowDialog() == DialogResult.OK && !string.IsNullOrWhiteSpace(parentDialog.SelectedPath))
+                        {
+                            PostToUi(new { type = "newProjectParentSelected", path = parentDialog.SelectedPath });
+                        }
+                    }
+                    break;
+
                 case "setWorkspace":
                     var path = json?["path"]?.GetValue<string>();
                     if (!string.IsNullOrWhiteSpace(path) && Directory.Exists(path))
@@ -226,7 +270,7 @@ public sealed class MainForm : Form
 
                 case "newChat":
                     StopActiveQwenProcess();
-                    _nativeAgentEngine?.ClearSession();
+                    _nativeAgentEngine?.ClearSession(_currentWorkspace);
                     _currentSessionId = null;
                     _settings.LastSessionId = null;
                     SaveSettings(_settings);
@@ -272,6 +316,10 @@ public sealed class MainForm : Form
                 case "openInExplorer":
                     Process.Start("explorer.exe", _currentWorkspace);
                     break;
+
+                case "copyAllSource":
+                    CopyAllSourceToClipboard();
+                    break;
             }
         }
         catch (Exception ex)
@@ -312,6 +360,20 @@ public sealed class MainForm : Form
         if (!string.IsNullOrWhiteSpace(_currentSessionId) && chatFile != null)
         {
             LoadSessionHistory(_currentSessionId, chatFile);
+        }
+        else
+        {
+            var nativeSession = _nativeAgentEngine.TryLoadSessionFromDisk(_currentWorkspace);
+            if (nativeSession != null)
+            {
+                _currentSessionId = nativeSession.Value.SessionId;
+                PostToUi(new
+                {
+                    type = "sessionLoaded",
+                    sessionId = nativeSession.Value.SessionId,
+                    messages = nativeSession.Value.UiMessages
+                });
+            }
         }
     }
 
@@ -359,6 +421,24 @@ public sealed class MainForm : Form
         if (recent != null)
         {
             LoadSessionHistory(recent.Value.sessionId, recent.Value.filePath);
+        }
+        else
+        {
+            var nativeSession = _nativeAgentEngine.TryLoadSessionFromDisk(path);
+            if (nativeSession != null)
+            {
+                _currentSessionId = nativeSession.Value.SessionId;
+                PostToUi(new
+                {
+                    type = "sessionLoaded",
+                    sessionId = nativeSession.Value.SessionId,
+                    messages = nativeSession.Value.UiMessages
+                });
+            }
+            else
+            {
+                _nativeAgentEngine.ClearSession();
+            }
         }
     }
 
@@ -560,6 +640,101 @@ public sealed class MainForm : Form
                     size = info.Length,
                     depth
                 });
+            }
+        }
+        catch { }
+    }
+
+    private static readonly HashSet<string> SourceExtensions = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ".html", ".htm", ".css", ".scss", ".less",
+        ".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx", ".vue", ".svelte",
+        ".cs", ".csproj", ".sln", ".xaml", ".razor",
+        ".json", ".xml", ".yaml", ".yml", ".toml", ".ini", ".cfg",
+        ".py", ".ps1", ".sh", ".bat", ".cmd", ".sql",
+        ".c", ".cpp", ".cc", ".h", ".hpp", ".go", ".rs", ".java", ".kt", ".php", ".rb",
+        ".md", ".txt"
+    };
+
+    private static readonly HashSet<string> IgnoredSourceFiles = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "WORKSPACE_SKELETON.md", "package-lock.json", "yarn.lock", "pnpm-lock.yaml"
+    };
+
+    private void CopyAllSourceToClipboard()
+    {
+        if (string.IsNullOrWhiteSpace(_currentWorkspace) || !Directory.Exists(_currentWorkspace))
+        {
+            PostToUi(new { type = "sourceCopied", fileCount = 0, chars = 0 });
+            return;
+        }
+
+        var files = new List<string>();
+        CollectSourceFiles(_currentWorkspace, files);
+
+        var sb = new StringBuilder();
+        int count = 0;
+
+        foreach (var file in files)
+        {
+            try
+            {
+                var info = new FileInfo(file);
+                if (info.Length > 512 * 1024) continue; // Skip >512 KB files
+
+                var content = File.ReadAllText(file, Encoding.UTF8);
+                if (content.Contains('\0')) continue; // Skip binary files
+
+                var relPath = Path.GetRelativePath(_currentWorkspace, file).Replace('\\', '/');
+                if (count > 0)
+                {
+                    sb.AppendLine();
+                    sb.AppendLine("-------------------");
+                    sb.AppendLine();
+                }
+
+                sb.AppendLine($"File: {relPath}");
+                sb.AppendLine("-------------------");
+                sb.AppendLine(content.TrimEnd());
+                count++;
+            }
+            catch { }
+        }
+
+        var output = sb.ToString();
+        if (count > 0 && !string.IsNullOrEmpty(output))
+        {
+            Clipboard.SetText(output);
+        }
+
+        PostToUi(new { type = "sourceCopied", fileCount = count, chars = output.Length });
+    }
+
+    private static void CollectSourceFiles(string current, List<string> output, int depth = 0)
+    {
+        if (depth > 8) return;
+
+        try
+        {
+            foreach (var file in Directory.GetFiles(current).OrderBy(Path.GetFileName))
+            {
+                var name = Path.GetFileName(file);
+                if (IgnoredSourceFiles.Contains(name)) continue;
+
+                var ext = Path.GetExtension(file);
+                if (SourceExtensions.Contains(ext) || name is "Dockerfile" or "Makefile")
+                {
+                    output.Add(file);
+                }
+            }
+
+            foreach (var dir in Directory.GetDirectories(current).OrderBy(Path.GetFileName))
+            {
+                var name = Path.GetFileName(dir);
+                if (name is ".git" or "node_modules" or "bin" or "obj" or ".vs" or ".qwen" or "__pycache__" or "dist" or "build" or ".next")
+                    continue;
+
+                CollectSourceFiles(dir, output, depth + 1);
             }
         }
         catch { }
@@ -901,6 +1076,15 @@ public sealed class MainForm : Form
         {
             effectiveBaseUrl = "http://127.0.0.1:8082/v1";
         }
+        else if (activeProfile.AuthType == "gemini" ||
+                 activeProfile.Model.StartsWith("gemini", StringComparison.OrdinalIgnoreCase) ||
+                 activeProfile.Id.Contains("gemini", StringComparison.OrdinalIgnoreCase))
+        {
+            if (string.IsNullOrWhiteSpace(effectiveBaseUrl))
+            {
+                effectiveBaseUrl = "https://generativelanguage.googleapis.com/v1beta/openai";
+            }
+        }
 
         if (!string.IsNullOrWhiteSpace(effectiveBaseUrl))
         {
@@ -1095,6 +1279,8 @@ public sealed class MainForm : Form
                             ?? _settings.Providers.First();
 
         await _nativeAgentEngine.RunPromptAsync(_currentWorkspace, prompt, activeProfile, _settings);
+        SendFileTree();
+        SendChatSessions();
     }
 
     private void StopActiveQwenProcess()
@@ -1371,8 +1557,14 @@ public sealed class MainForm : Form
                         parsed.InFlightPruningThreshold = 40000;
                     }
 
-                    // Auto-merge any newly added default profiles (like 9B & 14B Turbo) into existing user settings
                     bool changed = false;
+                    if (!raw.Contains("\"LlmRouletteEnabled\""))
+                    {
+                        parsed.LlmRouletteEnabled = true;
+                        changed = true;
+                    }
+
+                    // Auto-merge any newly added default profiles (like 9B & 14B Turbo) into existing user settings
                     foreach (var def in defaults.Providers)
                     {
                         if (!parsed.Providers.Any(p => p.Id == def.Id))
@@ -1419,6 +1611,7 @@ public sealed class StudioSettings
     public int AutoCompactThreshold { get; set; } = 65000;
     public bool InFlightPruningEnabled { get; set; } = true;
     public int InFlightPruningThreshold { get; set; } = 40000;
+    public bool LlmRouletteEnabled { get; set; } = true;
     public List<ProviderProfile> Providers { get; set; } = new();
 
     public static StudioSettings CreateDefault() => new()
@@ -1430,12 +1623,23 @@ public sealed class StudioSettings
         AutoCompactThreshold = 65000,
         InFlightPruningEnabled = true,
         InFlightPruningThreshold = 40000,
+        LlmRouletteEnabled = true,
         Providers = new List<ProviderProfile>
         {
             new()
             {
+                Id = "local-qwen38-flash-next",
+                Name = "Local: Qwen 3.8 Flash-Next 125B MoE (UD-Q3_K_XL + MTP)",
+                AuthType = "openai",
+                BaseUrl = "http://127.0.0.1:8081/v1",
+                ApiKey = "local-no-key-needed",
+                Model = "qwen3.8-flash-next",
+                IsLocal = true
+            },
+            new()
+            {
                 Id = "local-qwen38-q4",
-                Name = "Local: Qwen 3.8 27B Architect (UD-Q4_K_XL + 0.8B Draft)",
+                Name = "Local: Qwen 3.8 27B Architect (UD-Q4_K_XL + MTP)",
                 AuthType = "openai",
                 BaseUrl = "http://127.0.0.1:8081/v1",
                 ApiKey = "local-no-key-needed",
@@ -1475,7 +1679,7 @@ public sealed class StudioSettings
             new()
             {
                 Id = "local-qwen38-q6",
-                Name = "Local: Qwen 3.8 27B Dense (UD-Q6_K_XL)",
+                Name = "Local: Qwen 3.8 27B Dense (UD-Q6_K_XL + MTP)",
                 AuthType = "openai",
                 BaseUrl = "http://127.0.0.1:8081/v1",
                 ApiKey = "local-no-key-needed",
@@ -1494,12 +1698,42 @@ public sealed class StudioSettings
             },
             new()
             {
-                Id = "cloud-gemini",
-                Name = "Cloud: Google Gemini 2.5 Pro",
+                Id = "cloud-gemini-35-flash-lite",
+                Name = "Cloud: Google Gemini 3.5 Flash Lite ⚡",
                 AuthType = "gemini",
-                BaseUrl = "",
+                BaseUrl = "https://generativelanguage.googleapis.com/v1beta/openai",
                 ApiKey = "",
-                Model = "gemini-2.5-pro",
+                Model = "gemini-3.5-flash-lite",
+                IsLocal = false
+            },
+            new()
+            {
+                Id = "cloud-gemini-35-flash",
+                Name = "Cloud: Google Gemini 3.5 Flash ⚡",
+                AuthType = "gemini",
+                BaseUrl = "https://generativelanguage.googleapis.com/v1beta/openai",
+                ApiKey = "",
+                Model = "gemini-3.5-flash",
+                IsLocal = false
+            },
+            new()
+            {
+                Id = "cloud-groq-gptoss120b",
+                Name = "Cloud: Groq GPT-OSS 120B ⚡ (Ultra-Fast Free Tier)",
+                AuthType = "openai",
+                BaseUrl = "https://api.groq.com/openai/v1",
+                ApiKey = "",
+                Model = "openai/gpt-oss-120b",
+                IsLocal = false
+            },
+            new()
+            {
+                Id = "cloud-groq-qwen38",
+                Name = "Cloud: Groq Qwen 3.8 27B ⚡ (Free Tier)",
+                AuthType = "openai",
+                BaseUrl = "https://api.groq.com/openai/v1",
+                ApiKey = "",
+                Model = "qwen/qwen3.8-27b",
                 IsLocal = false
             },
             new()
@@ -1510,6 +1744,36 @@ public sealed class StudioSettings
                 BaseUrl = "https://api.deepseek.com/v1",
                 ApiKey = "",
                 Model = "deepseek-chat",
+                IsLocal = false
+            },
+            new()
+            {
+                Id = "cloud-groq-llama33",
+                Name = "Cloud: Groq Llama 3.3 70B ⚡ (Free Tier)",
+                AuthType = "openai",
+                BaseUrl = "https://api.groq.com/openai/v1",
+                ApiKey = "",
+                Model = "llama-3.3-70b-versatile",
+                IsLocal = false
+            },
+            new()
+            {
+                Id = "cloud-github-gpt4o-mini",
+                Name = "Cloud: GitHub Models: GPT-4o-mini 🐙 (Free Tier)",
+                AuthType = "openai",
+                BaseUrl = "https://models.inference.ai.azure.com",
+                ApiKey = "",
+                Model = "gpt-4o-mini",
+                IsLocal = false
+            },
+            new()
+            {
+                Id = "cloud-github-llama33",
+                Name = "Cloud: GitHub Models: Llama 3.3 70B 🐙 (Free Tier)",
+                AuthType = "openai",
+                BaseUrl = "https://models.inference.ai.azure.com",
+                ApiKey = "",
+                Model = "meta-llama-3.3-70b-instruct",
                 IsLocal = false
             },
             new()

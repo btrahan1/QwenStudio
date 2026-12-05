@@ -25,3 +25,7 @@ crash.log
 *.pdb
 *.cache
 
+## Local agent runtime artifacts
+.qwen/
+WORKSPACE_SKELETON.md
+

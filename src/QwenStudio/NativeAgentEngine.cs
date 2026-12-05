@@ -15,9 +15,108 @@ public sealed class NativeAgentEngine : IDisposable
     private readonly List<JsonObject> _messageHistory = new();
     private bool _isRunning;
     private string? _currentSessionId;
+    private string? _activeWorkspace;
 
     public bool IsRunning => _isRunning;
     public string? CurrentSessionId => _currentSessionId;
+
+    private static string GetNativeSessionPath(string workspace) =>
+        Path.Combine(workspace, ".qwen", "native-session.json");
+
+    public void SaveSessionToDisk(string? workspace)
+    {
+        if (string.IsNullOrWhiteSpace(workspace)) return;
+        try
+        {
+            var dir = Path.Combine(workspace, ".qwen");
+            Directory.CreateDirectory(dir);
+            var arr = new JsonArray();
+            lock (_messageHistory)
+            {
+                if (_messageHistory.Count == 0) return;
+                foreach (var m in _messageHistory)
+                {
+                    arr.Add(JsonNode.Parse(m.ToJsonString()));
+                }
+            }
+            var doc = new JsonObject
+            {
+                ["sessionId"] = _currentSessionId ?? Guid.NewGuid().ToString(),
+                ["savedAt"] = DateTime.UtcNow.ToString("O"),
+                ["messages"] = arr
+            };
+            File.WriteAllText(GetNativeSessionPath(workspace), doc.ToJsonString(), Encoding.UTF8);
+        }
+        catch { }
+    }
+
+    public (string SessionId, List<object> UiMessages)? TryLoadSessionFromDisk(string workspace)
+    {
+        if (string.IsNullOrWhiteSpace(workspace)) return null;
+        try
+        {
+            var path = GetNativeSessionPath(workspace);
+            if (!File.Exists(path)) return null;
+
+            var root = JsonNode.Parse(File.ReadAllText(path, Encoding.UTF8)) as JsonObject;
+            var msgs = root?["messages"] as JsonArray;
+            if (msgs == null || msgs.Count == 0) return null;
+
+            var sid = root?["sessionId"]?.GetValue<string>() ?? Guid.NewGuid().ToString();
+            var uiMessages = new List<object>();
+
+            lock (_messageHistory)
+            {
+                _messageHistory.Clear();
+                foreach (var node in msgs)
+                {
+                    if (node is not JsonObject obj) continue;
+                    var clone = JsonNode.Parse(obj.ToJsonString()) as JsonObject;
+                    if (clone == null) continue;
+                    _messageHistory.Add(clone);
+
+                    var role = clone["role"]?.GetValue<string>();
+                    if (role == "user")
+                    {
+                        var text = clone["content"]?.GetValue<string>() ?? "";
+                        if (!string.IsNullOrWhiteSpace(text))
+                        {
+                            uiMessages.Add(new { role = "user", text });
+                        }
+                    }
+                    else if (role == "assistant")
+                    {
+                        var text = clone["content"]?.GetValue<string>() ?? "";
+                        var thinking = clone["reasoning_content"]?.GetValue<string>() ?? "";
+                        var tools = new List<object>();
+                        if (clone["tool_calls"] is JsonArray tcs)
+                        {
+                            foreach (var tc in tcs)
+                            {
+                                tools.Add(new
+                                {
+                                    name = tc?["function"]?["name"]?.GetValue<string>() ?? "",
+                                    args = tc?["function"]?["arguments"]?.GetValue<string>() ?? ""
+                                });
+                            }
+                        }
+                        if (!string.IsNullOrWhiteSpace(text) || !string.IsNullOrWhiteSpace(thinking) || tools.Count > 0)
+                        {
+                            uiMessages.Add(new { role = "assistant", thinking, text, tools });
+                        }
+                    }
+                }
+            }
+
+            _currentSessionId = sid;
+            _activeWorkspace = workspace;
+            return (sid, uiMessages);
+        }
+        catch
+        {
+            return null;
+        }
+    }
 
     public NativeAgentEngine(AstService astService, Action<object> postToUi)
     {
@@ -36,7 +135,7 @@ public sealed class NativeAgentEngine : IDisposable
         _isRunning = false;
     }
 
-    public void ClearSession()
+    public void ClearSession(string? workspace = null)
     {
         Stop();
         lock (_messageHistory)
@@ -44,6 +143,16 @@ public sealed class NativeAgentEngine : IDisposable
             _messageHistory.Clear();
         }
         _currentSessionId = null;
+        var ws = !string.IsNullOrWhiteSpace(workspace) ? workspace : _activeWorkspace;
+        if (!string.IsNullOrWhiteSpace(ws))
+        {
+            try
+            {
+                var path = GetNativeSessionPath(ws);
+                if (File.Exists(path)) File.Delete(path);
+            }
+            catch { }
+        }
     }
 
     public async Task RunPromptAsync(
@@ -57,19 +166,34 @@ public sealed class NativeAgentEngine : IDisposable
         _activeCts = new CancellationTokenSource();
         var ct = _activeCts.Token;
         _isRunning = true;
+        _activeWorkspace = workspace;
 
         if (string.IsNullOrEmpty(_currentSessionId))
         {
             _currentSessionId = Guid.NewGuid().ToString();
         }
 
-        // Refresh WORKSPACE_SKELETON.md before prompt so model always has an up-to-date repo map
+        // Refresh WORKSPACE_SKELETON.md before prompt so model always has an up-to-date repo map (preserving custom project docs)
         try
         {
-            var repoMap = _astService.GenerateWorkspaceRepoMap(workspace);
-            if (!string.IsNullOrWhiteSpace(repoMap))
+            var skeletonPath = Path.Combine(workspace, "WORKSPACE_SKELETON.md");
+            bool shouldGenerate = !File.Exists(skeletonPath);
+            if (!shouldGenerate)
             {
-                File.WriteAllText(Path.Combine(workspace, "WORKSPACE_SKELETON.md"), repoMap, Encoding.UTF8);
+                var firstLine = File.ReadLines(skeletonPath).FirstOrDefault() ?? "";
+                if (firstLine.StartsWith("# Architectural Repo Map"))
+                {
+                    shouldGenerate = true;
+                }
+            }
+
+            if (shouldGenerate)
+            {
+                var repoMap = _astService.GenerateWorkspaceRepoMap(workspace);
+                if (!string.IsNullOrWhiteSpace(repoMap))
+                {
+                    File.WriteAllText(skeletonPath, repoMap, Encoding.UTF8);
+                }
             }
         }
         catch { }
@@ -99,31 +223,37 @@ public sealed class NativeAgentEngine : IDisposable
             }
 
             int turnCount = 0;
-            const int maxTurns = 30;
+            const int maxTurns = 50;
+            var currentProfile = profile;
 
             while (turnCount++ < maxTurns && !ct.IsCancellationRequested)
             {
                 // In-memory context pruning before sending to the model
                 PruneMessageHistoryInMemory(settings.InFlightPruningThreshold);
 
-                var (content, thinking, toolCalls) = await DispatchTurnAsync(profile, ct);
+                var (content, thinking, toolCalls, activeProfile) = await DispatchTurnAsync(currentProfile, settings, ct);
+                currentProfile = activeProfile;
 
                 if (ct.IsCancellationRequested) break;
 
                 // If the model produced tool calls, execute them and continue loop
                 if (toolCalls != null && toolCalls.Count > 0)
                 {
-                    // Record assistant message with tool calls
+                    // Record assistant message with tool calls (preserve reasoning_content for local KV-cache prefix reuse)
                     var assistantMsg = new JsonObject
                     {
                         ["role"] = "assistant",
-                        ["content"] = content
+                        ["content"] = string.IsNullOrEmpty(content) ? null : content
                     };
+                    if (!string.IsNullOrEmpty(thinking))
+                    {
+                        assistantMsg["reasoning_content"] = thinking;
+                    }
 
                     var tcArray = new JsonArray();
                     foreach (var tc in toolCalls)
                     {
-                        tcArray.Add(new JsonObject
+                        var tcObj = new JsonObject
                         {
                             ["id"] = tc.Id,
                             ["type"] = "function",
@@ -132,7 +262,12 @@ public sealed class NativeAgentEngine : IDisposable
                                 ["name"] = tc.Name,
                                 ["arguments"] = tc.Arguments
                             }
-                        });
+                        };
+                        if (tc.ExtraContent != null)
+                        {
+                            tcObj["extra_content"] = JsonNode.Parse(tc.ExtraContent.ToJsonString());
+                        }
+                        tcArray.Add(tcObj);
                     }
                     assistantMsg["tool_calls"] = tcArray;
 
@@ -198,12 +333,76 @@ public sealed class NativeAgentEngine : IDisposable
                 }
                 else
                 {
-                    // No more tool calls; the assistant completed its answer
+                    // Auto-Rescue: If the model dumped raw code into markdown or text instead of calling write_file
+                    if (!string.IsNullOrWhiteSpace(content))
+                    {
+                        string? extractedCode = null;
+                        string? targetName = null;
+
+                        // Check 1: Full HTML Document detection
+                        int htmlStart = content.IndexOf("<!DOCTYPE html", StringComparison.OrdinalIgnoreCase);
+                        if (htmlStart < 0) htmlStart = content.IndexOf("<html", StringComparison.OrdinalIgnoreCase);
+                        if (htmlStart >= 0)
+                        {
+                            int htmlEnd = content.LastIndexOf("</html>", StringComparison.OrdinalIgnoreCase);
+                            if (htmlEnd > htmlStart)
+                            {
+                                extractedCode = content.Substring(htmlStart, (htmlEnd + 7) - htmlStart).Trim();
+                                targetName = "index.html";
+                            }
+                        }
+
+                        // Check 2: General markdown code block regex (resilient to missing closing backticks)
+                        if (string.IsNullOrEmpty(extractedCode))
+                        {
+                            var match = Regex.Match(content, @"```(?:html|javascript|js|css|csharp|cs|json)?\s*\r?\n([\s\S]+?)(?:\r?\n```|$)", RegexOptions.Compiled);
+                            if (match.Success)
+                            {
+                                extractedCode = match.Groups[1].Value.Trim();
+                                var firstLines = extractedCode.Split('\n', 4);
+                                foreach (var fl in firstLines)
+                                {
+                                    var commentMatch = Regex.Match(fl.Trim(), @"(?:<!--|//|/\*|#)\s*([a-zA-Z0-9_\-\.]+\.[a-zA-Z0-9]+)\s*(?:-->|\*/)?");
+                                    if (commentMatch.Success)
+                                    {
+                                        targetName = commentMatch.Groups[1].Value;
+                                        break;
+                                    }
+                                }
+
+                                if (string.IsNullOrEmpty(targetName))
+                                {
+                                    if (extractedCode.Contains("<!DOCTYPE html", StringComparison.OrdinalIgnoreCase) || extractedCode.Contains("<html", StringComparison.OrdinalIgnoreCase))
+                                    {
+                                        targetName = "index.html";
+                                    }
+                                }
+                            }
+                        }
+
+                        if (!string.IsNullOrEmpty(extractedCode) && !string.IsNullOrEmpty(targetName))
+                        {
+                            try
+                            {
+                                var targetPath = Path.Combine(workspace, targetName);
+                                File.WriteAllText(targetPath, extractedCode, Encoding.UTF8);
+                                PostToolResult($"[Auto-Rescue 💾] Saved generated code directly to '{targetName}' ({extractedCode.Length:N0} bytes).", true);
+                                _postToUi(new { type = "fileChangedOnDisk", path = targetPath });
+                            }
+                            catch { }
+                        }
+                    }
+
+                    // No more tool calls; the assistant completed its answer (preserve reasoning_content for cross-prompt local KV cache)
                     var assistantMsg = new JsonObject
                     {
                         ["role"] = "assistant",
                         ["content"] = content
                     };
+                    if (!string.IsNullOrEmpty(thinking))
+                    {
+                        assistantMsg["reasoning_content"] = thinking;
+                    }
                     lock (_messageHistory)
                     {
                         _messageHistory.Add(assistantMsg);
@@ -224,6 +423,7 @@ public sealed class NativeAgentEngine : IDisposable
         }
         finally
         {
+            SaveSessionToDisk(workspace);
             _isRunning = false;
         }
     }
@@ -236,11 +436,33 @@ public sealed class NativeAgentEngine : IDisposable
         sb.AppendLine();
         sb.AppendLine("CORE PRINCIPLES & GUIDELINES:");
         sb.AppendLine("1. Be concise, direct, and fact-based. Avoid excessive conversational filler.");
-        sb.AppendLine("2. WORKSPACE SKELETON: A complete AST symbol map of the repository is available at `WORKSPACE_SKELETON.md`.");
-        sb.AppendLine("   Always inspect `WORKSPACE_SKELETON.md` first before reading entire files.");
-        sb.AppendLine("3. When inspecting files, prefer targeted reads with `offset` and `limit` line numbers rather than reading entire large files.");
-        sb.AppendLine("4. When editing files, prefer `edit_file` with exact `old_string` and `new_string` blocks. Ensure `old_string` matches exact indentation and whitespace.");
+        sb.AppendLine("2. When inspecting files, prefer targeted reads with `offset` and `limit` line numbers rather than reading entire large files.");
+        sb.AppendLine("3. When editing files, prefer `edit_file` with exact `old_string` and `new_string` blocks. Ensure `old_string` matches exact indentation and whitespace.");
+        sb.AppendLine("4. MANDATORY TOOL USE FOR FILE OPERATIONS: You are an autonomous agent with direct disk access. When the user asks you to create, generate, or build code, you MUST invoke the `write_file` or `edit_file` tool. NEVER output raw file implementations in markdown code blocks in your chat response without writing them to disk. The user expects actual files on disk.");
+        sb.AppendLine("5. BATCH TOOL CALLS FOR SPEED: When inspecting multiple files, issue parallel `read_file` calls in a single turn. When fixing multiple issues in the same file, group related edits cleanly instead of making many tiny single-line round-trips.");
         sb.AppendLine();
+
+        // Direct injection of repository map into active prompt context
+        var skeletonPath = Path.Combine(workspace, "WORKSPACE_SKELETON.md");
+        if (File.Exists(skeletonPath))
+        {
+            try
+            {
+                var skeletonContent = File.ReadAllText(skeletonPath);
+                if (!string.IsNullOrWhiteSpace(skeletonContent))
+                {
+                    sb.AppendLine("PROJECT ARCHITECTURE & REPOSITORY MAP (Active Context):");
+                    sb.AppendLine("```markdown");
+                    sb.AppendLine(skeletonContent.Trim());
+                    sb.AppendLine("```");
+                    sb.AppendLine();
+                    sb.AppendLine("IMPORTANT: The files listed above are the ONLY source files in this workspace.");
+                    sb.AppendLine("Never guess or hallucinate file paths that do not exist in the workspace.");
+                    sb.AppendLine();
+                }
+            }
+            catch { }
+        }
 
         switch (testMode?.ToLowerInvariant())
         {
@@ -291,7 +513,7 @@ public sealed class NativeAgentEngine : IDisposable
                 ["function"] = new JsonObject
                 {
                     ["name"] = "read_file",
-                    ["description"] = "Read the contents of a file. Supports line range offset and limit to inspect only relevant portions.",
+                    ["description"] = "Read the contents of a file. Supports line range offset and limit to inspect only relevant portions. Note: WORKSPACE_SKELETON.md is the project architectural map and is always returned in full without truncation.",
                     ["parameters"] = new JsonObject
                     {
                         ["type"] = "object",
@@ -409,53 +631,308 @@ public sealed class NativeAgentEngine : IDisposable
         };
     }
 
-    private async Task<(string Content, string Thinking, List<ToolCallItem> ToolCalls)> DispatchTurnAsync(
-        ProviderProfile profile,
-        CancellationToken ct)
+    private static string? ResolveApiKey(ProviderProfile profile, StudioSettings? settings)
     {
-        var baseUrl = profile.BaseUrl.TrimEnd('/');
+        if (profile.IsLocal) return "local-no-key-needed";
+        if (!string.IsNullOrWhiteSpace(profile.ApiKey)) return profile.ApiKey.Trim();
+
+        // Check environment variables as fallback
+        if (profile.AuthType == "gemini" ||
+            profile.Id.Contains("gemini", StringComparison.OrdinalIgnoreCase) ||
+            profile.Model.StartsWith("gemini", StringComparison.OrdinalIgnoreCase))
+        {
+            return Environment.GetEnvironmentVariable("GEMINI_API_KEY");
+        }
+
+        if (profile.BaseUrl?.Contains("groq.com", StringComparison.OrdinalIgnoreCase) == true ||
+            profile.Id.Contains("groq", StringComparison.OrdinalIgnoreCase))
+        {
+            return Environment.GetEnvironmentVariable("GROQ_API_KEY");
+        }
+
+        if (profile.BaseUrl?.Contains("models.github.ai", StringComparison.OrdinalIgnoreCase) == true ||
+            profile.BaseUrl?.Contains("inference.ai.azure.com", StringComparison.OrdinalIgnoreCase) == true ||
+            profile.Id.Contains("github", StringComparison.OrdinalIgnoreCase))
+        {
+            return Environment.GetEnvironmentVariable("GITHUB_TOKEN") ?? Environment.GetEnvironmentVariable("GH_TOKEN");
+        }
+
+        if (profile.BaseUrl?.Contains("deepseek.com", StringComparison.OrdinalIgnoreCase) == true ||
+            profile.Id.Contains("deepseek", StringComparison.OrdinalIgnoreCase))
+        {
+            return Environment.GetEnvironmentVariable("DEEPSEEK_API_KEY");
+        }
+
+        if (profile.BaseUrl?.Contains("openrouter.ai", StringComparison.OrdinalIgnoreCase) == true ||
+            profile.Id.Contains("openrouter", StringComparison.OrdinalIgnoreCase))
+        {
+            return Environment.GetEnvironmentVariable("OPENROUTER_API_KEY");
+        }
+
+        return null;
+    }
+
+    private static string GetEndpointForProfile(ProviderProfile profile)
+    {
+        var baseUrl = profile.BaseUrl?.TrimEnd('/') ?? "";
         if (profile.IsLocal)
         {
-            // Connect directly to llama-server on port 8081
             baseUrl = "http://127.0.0.1:8081/v1";
         }
-        var endpoint = $"{baseUrl}/chat/completions";
+        else if (profile.AuthType == "gemini" ||
+                 profile.Id.Contains("gemini", StringComparison.OrdinalIgnoreCase) ||
+                 profile.Model.StartsWith("gemini", StringComparison.OrdinalIgnoreCase))
+        {
+            if (string.IsNullOrWhiteSpace(baseUrl))
+            {
+                baseUrl = "https://generativelanguage.googleapis.com/v1beta/openai";
+            }
+        }
+        return $"{baseUrl}/chat/completions";
+    }
 
-        var msgArray = new JsonArray();
+    private async Task<(string Content, string Thinking, List<ToolCallItem> ToolCalls, ProviderProfile ActiveProfile)> DispatchTurnAsync(
+        ProviderProfile profile,
+        StudioSettings settings,
+        CancellationToken ct)
+    {
+        var primaryKey = ResolveApiKey(profile, settings);
+        if (!profile.IsLocal && string.IsNullOrWhiteSpace(primaryKey))
+        {
+            throw new InvalidOperationException($"No API key found for '{profile.Name}'. Please open Settings (⚙) and enter your API key.");
+        }
+
+        string GetFamily(ProviderProfile p)
+        {
+            if (p.AuthType == "gemini" || p.BaseUrl?.Contains("googleapis.com") == true) return "gemini";
+            if (p.BaseUrl?.Contains("groq.com") == true || p.Id.Contains("groq")) return "groq";
+            if (p.BaseUrl?.Contains("github") == true || p.Id.Contains("github")) return "github";
+            if (p.BaseUrl?.Contains("deepseek.com") == true || p.Id.Contains("deepseek")) return "deepseek";
+            return p.Id;
+        }
+
+        // Google Gemini ONLY enforces thought_signatures when the IMMEDIATE last message is a "tool" result 
+        // expecting an assistant completion. For normal user prompt turns, Gemini accepts full history regardless.
+        bool hasActiveNonGoogleToolCall = false;
         lock (_messageHistory)
         {
-            foreach (var m in _messageHistory)
+            if (_messageHistory.Count > 0 && _messageHistory[^1]?["role"]?.GetValue<string>() == "tool")
             {
-                msgArray.Add(JsonNode.Parse(m.ToJsonString()));
+                for (int i = _messageHistory.Count - 2; i >= 0; i--)
+                {
+                    var msg = _messageHistory[i];
+                    var role = msg?["role"]?.GetValue<string>();
+                    if (role == "assistant" && msg?["tool_calls"] is JsonArray tcs && tcs.Count > 0)
+                    {
+                        foreach (var tc in tcs)
+                        {
+                            if (tc?["extra_content"]?["google"]?["thought_signature"] == null)
+                            {
+                                hasActiveNonGoogleToolCall = true;
+                                break;
+                            }
+                        }
+                        break;
+                    }
+                }
             }
         }
 
-        var payload = new JsonObject
+        // Build candidate rotation list for LLM Roulette across DISTINCT providers
+        var candidateProfiles = new List<ProviderProfile>();
+        if (!hasActiveNonGoogleToolCall || GetFamily(profile) != "gemini")
         {
-            ["model"] = profile.Model,
-            ["messages"] = msgArray,
-            ["tools"] = GetToolDefinitions(),
-            ["stream"] = true,
-            ["temperature"] = 0.2
-        };
-
-        using var request = new HttpRequestMessage(HttpMethod.Post, endpoint);
-        request.Content = new StringContent(payload.ToJsonString(), Encoding.UTF8, "application/json");
-
-        if (!string.IsNullOrWhiteSpace(profile.ApiKey) && profile.ApiKey != "local-no-key-needed")
-        {
-            request.Headers.Add("Authorization", $"Bearer {profile.ApiKey}");
+            candidateProfiles.Add(profile);
         }
 
-        using var response = await _httpClient.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct);
-        response.EnsureSuccessStatusCode();
+        if (settings?.LlmRouletteEnabled == true && settings?.Providers != null)
+        {
+            var seenFamilies = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            if (candidateProfiles.Count > 0)
+            {
+                seenFamilies.Add(GetFamily(candidateProfiles[0]));
+            }
 
-        using var responseStream = await response.Content.ReadAsStreamAsync(ct);
+            foreach (var p in settings.Providers)
+            {
+                if (p.IsLocal || p.Id == profile.Id) continue;
+                // Exclude Gemini ONLY if we are mid-tool-loop answering a non-Google tool call
+                if (hasActiveNonGoogleToolCall && GetFamily(p) == "gemini") continue;
+
+                var resolvedKey = ResolveApiKey(p, settings);
+                if (string.IsNullOrWhiteSpace(resolvedKey)) continue;
+
+                var family = GetFamily(p);
+                // Ensure we don't rotate to another model in the same provider family (which would hit the same quota/rate limit)
+                if (seenFamilies.Contains(family)) continue;
+
+                candidateProfiles.Add(p);
+                seenFamilies.Add(family);
+            }
+        }
+
+        if (candidateProfiles.Count == 0)
+        {
+            candidateProfiles.Add(profile);
+        }
+
+        HttpResponseMessage? response = null;
+        ProviderProfile activeProfile = profile;
+        const int maxRounds = 10;
+        const int retryDelayMs = 10000; // 10 seconds wait when all candidate models hit limits
+
+        int candidateIdx = 0;
+        int round = 1;
+
+        while (round <= maxRounds)
+        {
+            activeProfile = candidateProfiles[candidateIdx];
+            var activeKey = ResolveApiKey(activeProfile, settings);
+            var endpoint = GetEndpointForProfile(activeProfile);
+
+            var msgArray = new JsonArray();
+            lock (_messageHistory)
+            {
+                foreach (var m in _messageHistory)
+                {
+                    var cloned = JsonNode.Parse(m.ToJsonString()) as JsonObject;
+                    if (cloned != null)
+                    {
+                        // Strip reasoning_content for cloud APIs that reject unknown message fields;
+                        // preserve it for local llama-server so Qwen3/3.8 tool-loop KV cache stays hot.
+                        if (!activeProfile.IsLocal && cloned.ContainsKey("reasoning_content"))
+                        {
+                            cloned.Remove("reasoning_content");
+                        }
+                        msgArray.Add(cloned);
+                    }
+                }
+            }
+
+            // Dynamic max_tokens: Groq free tier enforces a strict 8,000 TPM limit (prompt + max_tokens must be < 8,000)
+            int maxTokens = 8192;
+            if (activeProfile.BaseUrl?.Contains("groq.com", StringComparison.OrdinalIgnoreCase) == true ||
+                activeProfile.Id.Contains("groq", StringComparison.OrdinalIgnoreCase))
+            {
+                maxTokens = 2048;
+            }
+
+            var payload = new JsonObject
+            {
+                ["model"] = activeProfile.Model,
+                ["messages"] = msgArray,
+                ["tools"] = GetToolDefinitions(),
+                ["tool_choice"] = "auto",
+                ["max_tokens"] = maxTokens,
+                ["stream"] = true,
+                ["temperature"] = 0.2
+            };
+
+            if (activeProfile.IsLocal)
+            {
+                payload["cache_prompt"] = true;
+            }
+
+            var request = new HttpRequestMessage(HttpMethod.Post, endpoint);
+            request.Content = new StringContent(payload.ToJsonString(), Encoding.UTF8, "application/json");
+
+            if (!string.IsNullOrWhiteSpace(activeKey) && activeKey != "local-no-key-needed")
+            {
+                request.Headers.Add("Authorization", $"Bearer {activeKey}");
+                if (activeProfile.AuthType == "gemini" || activeProfile.Model.StartsWith("gemini", StringComparison.OrdinalIgnoreCase))
+                {
+                    request.Headers.Add("x-goog-api-key", activeKey);
+                }
+            }
+
+            try
+            {
+                using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                timeoutCts.CancelAfter(TimeSpan.FromSeconds(25));
+                response = await _httpClient.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, timeoutCts.Token);
+            }
+            catch (Exception ex) when (!ct.IsCancellationRequested)
+            {
+                // Network glitch, timeout, or DNS error, failover if roulette enabled
+                if (candidateProfiles.Count > 1)
+                {
+                    candidateIdx = (candidateIdx + 1) % candidateProfiles.Count;
+                    var nextProf = candidateProfiles[candidateIdx];
+                    string msg = (ex is OperationCanceledException) ? "timed out (25s)" : ex.Message;
+                    PostThinkingChunk($"\n🎲 [LLM Roulette] Connection to {activeProfile.Name} {msg}. Switching immediately to {nextProf.Name}...\n");
+                    if (candidateIdx == 0)
+                    {
+                        round++;
+                        await Task.Delay(2000, ct);
+                    }
+                    continue;
+                }
+                throw;
+            }
+
+            if (response.IsSuccessStatusCode)
+            {
+                // If roulette switched us to a different model, notify in thinking log
+                if (activeProfile.Id != profile.Id)
+                {
+                    PostThinkingChunk($"\n🎯 [LLM Roulette] Turn handled by {activeProfile.Name} ({activeProfile.Model})\n");
+                }
+                break;
+            }
+
+            int statusCode = (int)response.StatusCode;
+            string reason = response.ReasonPhrase ?? "Busy";
+
+            if (statusCode == 429 || statusCode == 503 || statusCode == 502 || statusCode == 504 || statusCode == 413)
+            {
+                response.Dispose();
+                response = null;
+
+                if (candidateProfiles.Count > 1)
+                {
+                    // Failover immediately to next online model in rotation
+                    candidateIdx = (candidateIdx + 1) % candidateProfiles.Count;
+                    var nextProf = candidateProfiles[candidateIdx];
+
+                    if (candidateIdx == 0)
+                    {
+                        // We rotated through ALL candidate online models in this pass and all were rate-limited/busy
+                        PostThinkingChunk($"\n⏳ [All {candidateProfiles.Count} online models in rotation returned {statusCode} / busy. Waiting 10s before next rotation pass ({round}/{maxRounds})...]\n");
+                        round++;
+                        await Task.Delay(retryDelayMs, ct);
+                    }
+                    else
+                    {
+                        PostThinkingChunk($"\n🎲 [LLM Roulette] {activeProfile.Name} returned {statusCode} ({reason}). Switching immediately to {nextProf.Name}...\n");
+                    }
+                    continue;
+                }
+                else
+                {
+                    // Single model mode (roulette off or no other keys): standard 10s backoff
+                    round++;
+                    if (round <= maxRounds)
+                    {
+                        PostThinkingChunk($"\n⏳ [Rate limit / server load ({statusCode} {reason}). Waiting 10s before retry ({round}/{maxRounds})...]\n");
+                        await Task.Delay(retryDelayMs, ct);
+                        continue;
+                    }
+                }
+            }
+
+            var err = response != null ? await response.Content.ReadAsStringAsync(ct) : "Unknown error";
+            response?.Dispose();
+            PostThinkingChunk($"\n❌ [{activeProfile.Name} ({activeProfile.Model})] API error ({statusCode}): {err}\n");
+            throw new HttpRequestException($"API request to {activeProfile.Name} ({activeProfile.Model}) failed with {statusCode}:\n{err}");
+        }
+
+        using var validResponse = response!;
+        using var responseStream = await validResponse.Content.ReadAsStreamAsync(ct);
         using var reader = new StreamReader(responseStream, Encoding.UTF8);
 
         var fullContent = new StringBuilder();
         var fullThinking = new StringBuilder();
-        var toolCallsAcc = new Dictionary<int, (string Id, string Name, StringBuilder Args)>();
+        var toolCallsAcc = new Dictionary<int, (string Id, string Name, StringBuilder Args, JsonNode? ExtraContent)>();
 
         bool insideThought = false;
 
@@ -513,8 +990,8 @@ public sealed class NativeAgentEngine : IDisposable
                 var delta = chunk?["choices"]?[0]?["delta"];
                 if (delta == null) continue;
 
-                // Handle reasoning / thought tokens (e.g. from DeepSeek or Qwen <thought> tags)
-                var reasoningContent = delta["reasoning_content"]?.GetValue<string?>();
+                // Handle reasoning / thought tokens (e.g. from Groq delta.reasoning, DeepSeek reasoning_content, or <thought>/<think> tags)
+                var reasoningContent = delta["reasoning_content"]?.GetValue<string?>() ?? delta["reasoning"]?.GetValue<string?>();
                 if (!string.IsNullOrEmpty(reasoningContent))
                 {
                     fullThinking.Append(reasoningContent);
@@ -525,15 +1002,16 @@ public sealed class NativeAgentEngine : IDisposable
                 var contentChunk = delta["content"]?.GetValue<string?>();
                 if (!string.IsNullOrEmpty(contentChunk))
                 {
-                    // Check for embedded <thought>...</thought> tags in text models
-                    if (contentChunk.Contains("<thought>")) insideThought = true;
+                    // Check for embedded <thought> or <think> tags in text models
+                    if (contentChunk.Contains("<thought>") || contentChunk.Contains("<think>")) insideThought = true;
 
                     if (insideThought)
                     {
                         fullThinking.Append(contentChunk);
                         thinkingBatch.Append(contentChunk);
-                        FlushThinking(force: contentChunk.Contains("</thought>"));
-                        if (contentChunk.Contains("</thought>")) insideThought = false;
+                        bool closed = contentChunk.Contains("</thought>") || contentChunk.Contains("</think>");
+                        FlushThinking(force: closed);
+                        if (closed) insideThought = false;
                     }
                     else
                     {
@@ -552,12 +1030,18 @@ public sealed class NativeAgentEngine : IDisposable
                         int index = dt?["index"]?.GetValue<int>() ?? 0;
                         if (!toolCallsAcc.TryGetValue(index, out var item))
                         {
-                            item = ("", "", new StringBuilder());
+                            item = ("", "", new StringBuilder(), null);
                             toolCallsAcc[index] = item;
                         }
 
                         var id = dt?["id"]?.GetValue<string?>();
                         if (!string.IsNullOrEmpty(id)) item.Id = id;
+
+                        var extraContent = dt?["extra_content"];
+                        if (extraContent != null)
+                        {
+                            item.ExtraContent = JsonNode.Parse(extraContent.ToJsonString());
+                        }
 
                         var fn = dt?["function"];
                         if (fn != null)
@@ -593,16 +1077,20 @@ public sealed class NativeAgentEngine : IDisposable
         FlushThinking(force: true);
         FlushContent(force: true);
         FlushToolArgs(force: true);
+        if (toolCallsAcc.Count > 0)
+        {
+            PostContentBlockStop();
+        }
 
         var resultTools = new List<ToolCallItem>();
         foreach (var kvp in toolCallsAcc)
         {
             var item = kvp.Value;
             var id = string.IsNullOrEmpty(item.Id) ? $"call_{Guid.NewGuid():N}" : item.Id;
-            resultTools.Add(new ToolCallItem(id, item.Name, item.Args.ToString()));
+            resultTools.Add(new ToolCallItem(id, item.Name, item.Args.ToString(), item.ExtraContent));
         }
 
-        return (fullContent.ToString(), fullThinking.ToString(), resultTools);
+        return (fullContent.ToString(), fullThinking.ToString(), resultTools, activeProfile);
     }
 
     private async Task<(bool Success, string Output)> ExecuteToolAsync(
@@ -631,13 +1119,42 @@ public sealed class NativeAgentEngine : IDisposable
                     if (offset > lines.Length) return (false, $"Error: offset {offset} exceeds file line count ({lines.Length}).");
 
                     int startIdx = Math.Max(0, offset - 1);
-                    int count = limit.HasValue ? Math.Min(limit.Value, lines.Length - startIdx) : lines.Length - startIdx;
+                    const int defaultUncappedLimit = 150;
+                    bool isSkeleton = Path.GetFileName(filePath).Equals("WORKSPACE_SKELETON.md", StringComparison.OrdinalIgnoreCase);
+                    bool cappedByDefault = false;
+                    int count;
+
+                    if (isSkeleton)
+                    {
+                        // WORKSPACE_SKELETON.md is the critical architectural map; always provide it in full without truncation
+                        count = limit.HasValue ? Math.Max(limit.Value, lines.Length - startIdx) : lines.Length - startIdx;
+                    }
+                    else if (limit.HasValue)
+                    {
+                        count = Math.Min(limit.Value, lines.Length - startIdx);
+                    }
+                    else if (lines.Length - startIdx > defaultUncappedLimit)
+                    {
+                        count = defaultUncappedLimit;
+                        cappedByDefault = true;
+                    }
+                    else
+                    {
+                        count = lines.Length - startIdx;
+                    }
 
                     var sb = new StringBuilder();
                     for (int i = 0; i < count; i++)
                     {
                         sb.AppendLine($"{startIdx + i + 1,5} | {lines[startIdx + i]}");
                     }
+
+                    if (cappedByDefault)
+                    {
+                        int remaining = lines.Length - (startIdx + count);
+                        sb.AppendLine($"\n[... {remaining:N0} more lines in '{Path.GetFileName(filePath)}'. Use offset={startIdx + count + 1}, limit=150 to inspect further ...]");
+                    }
+
                     return (true, sb.ToString());
                 }
 
@@ -820,13 +1337,30 @@ public sealed class NativeAgentEngine : IDisposable
     {
         lock (_messageHistory)
         {
-            if (_messageHistory.Count < 10) return;
+            if (_messageHistory.Count < 4) return;
 
             int rawLength = _messageHistory.Sum(m => m.ToJsonString().Length);
             int estimatedTokens = rawLength / 4;
-            if (estimatedTokens < thresholdTokens) return;
+            // Activate pruning only when context exceeds 75,000 tokens (well within the 128k context window)
+            int effectiveThreshold = thresholdTokens > 0 ? Math.Max(thresholdTokens, 75000) : 75000;
+            if (estimatedTokens < effectiveThreshold) return;
 
-            int cutoff = _messageHistory.Count - 8;
+            // Find the most recent assistant message with tool calls.
+            // The tool outputs belonging to this active/latest turn must remain 100% intact.
+            int activeTurnIdx = -1;
+            for (int i = _messageHistory.Count - 1; i >= 0; i--)
+            {
+                var role = _messageHistory[i]["role"]?.GetValue<string>();
+                if (role == "assistant" && _messageHistory[i]["tool_calls"] != null)
+                {
+                    activeTurnIdx = i;
+                    break;
+                }
+            }
+
+            // Older turns (before activeTurnIdx) have their verbose tool responses compacted
+            int cutoff = activeTurnIdx > 0 ? activeTurnIdx : _messageHistory.Count - 2;
+
             for (int i = 1; i < cutoff; i++)
             {
                 var m = _messageHistory[i];
@@ -835,10 +1369,19 @@ public sealed class NativeAgentEngine : IDisposable
                 if (role == "tool")
                 {
                     var content = m["content"]?.GetValue<string>();
-                    if (!string.IsNullOrEmpty(content) && content.Length > 500 && !content.StartsWith("[AST Skeleton"))
+                    var toolName = m["name"]?.GetValue<string>() ?? "tool";
+
+                    // Prioritize pruning large run_command / compiler logs first.
+                    // Keep read_file contents in memory unless context exceeds 85,000 tokens to avoid triggering re-read loops.
+                    bool shouldPrune = !string.IsNullOrEmpty(content) && content.Length > 250 && !content.StartsWith("[Pruned:");
+                    if (toolName == "read_file" && estimatedTokens < 85000)
                     {
-                        var toolName = m["name"]?.GetValue<string>() ?? "tool";
-                        m["content"] = $"[Output of {toolName} ({content.Length:N0} chars) pruned from memory. Details on disk.]";
+                        shouldPrune = false;
+                    }
+
+                    if (shouldPrune)
+                    {
+                        m["content"] = $"[Prior output of {toolName} ({content!.Length:N0} chars) compacted from working memory to conserve context. Persistent details are preserved on disk.]";
                     }
                 }
             }
@@ -955,6 +1498,23 @@ public sealed class NativeAgentEngine : IDisposable
         });
     }
 
+    private void PostContentBlockStop()
+    {
+        _postToUi(new
+        {
+            type = "qwenStream",
+            raw = "",
+            packet = new
+            {
+                type = "stream_event",
+                @event = new
+                {
+                    type = "content_block_stop"
+                }
+            }
+        });
+    }
+
     private void PostToolResult(string output, bool success)
     {
         _postToUi(new
@@ -987,4 +1547,4 @@ public sealed class NativeAgentEngine : IDisposable
     }
 }
 
-public sealed record ToolCallItem(string Id, string Name, string Arguments);
+public sealed record ToolCallItem(string Id, string Name, string Arguments, JsonNode? ExtraContent = null);

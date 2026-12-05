@@ -714,6 +714,9 @@
       <div class="workspace-bar">
         <span>📁</span>
         <span class="workspace-path" id="workspacePathLabel">C:\Users\Bart\Projects\webcontacts</span>
+        <button class="btn btn-primary" onclick="openNewProjectModal()" title="Create a new project folder and switch to it immediately" style="background:var(--primary); color:#fff; font-weight:600; display:inline-flex; align-items:center; gap:5px; border-color:var(--primary);">
+          <span>✨</span> New Project
+        </button>
         <button class="btn" onclick="sendHost({action:'pickFolder'})">Browse…</button>
         <button class="btn" onclick="sendHost({action:'openInExplorer'})" title="Open in Windows Explorer">↗</button>
       </div>
@@ -736,6 +739,11 @@
         🧪 Fast Sanity
       </button>
 
+      <!-- LLM Roulette Toggle Pill -->
+      <button class="btn" id="rouletteToggleBtn" onclick="toggleRouletteQuick()" title="LLM Roulette: Automatically fail over between online models (Gemini, Groq Llama 3.3, GitHub Models) when busy (503) or rate limited (429)" style="padding:4px 10px; font-size:11px; font-weight:700;">
+        🎲 Roulette: ON
+      </button>
+
       <!-- Model / Provider Switcher -->
       <select id="providerSelect" onchange="onProviderChanged()"></select>
       <button class="btn" onclick="openSettingsModal()">⚙ Models / API Keys</button>
@@ -756,7 +764,10 @@
       <div class="sidebar-pane active" id="paneFiles">
         <div style="display:flex; justify-content:space-between; align-items:center; padding:4px 6px 8px;">
           <span style="font-size:11px; color:var(--text-muted); font-weight:600;">WORKSPACE EXPLORER</span>
-          <button class="btn" style="padding:2px 7px; font-size:11px;" onclick="sendHost({action:'refreshFiles'})">↻</button>
+          <div style="display:flex; gap:4px; align-items:center;">
+            <button id="copyAllSourceBtn" class="btn" style="padding:2px 7px; font-size:11px;" onclick="sendHost({action:'copyAllSource'})" title="Copy all source code files to clipboard">📋 Copy All</button>
+            <button class="btn" style="padding:2px 7px; font-size:11px;" onclick="sendHost({action:'refreshFiles'})" title="Refresh files">↻</button>
+          </div>
         </div>
         <div id="fileTreeList"></div>
       </div>
@@ -920,10 +931,54 @@
             </label>
           </div>
         </div>
+        <div style="background:var(--bg-elevated); border:1px solid var(--border); border-radius:8px; padding:12px; margin-top:8px;">
+          <div style="font-size:12.5px; font-weight:700; margin-bottom:4px;">🎲 LLM Roulette (Dynamic Cloud Failover)</div>
+          <div style="font-size:11.5px; color:var(--text-muted); margin-bottom:10px; line-height:1.4;">
+            When active, if your primary online model returns <strong>429 (Rate Limit)</strong> or <strong>503 (Server Busy)</strong>, the engine fails over immediately across other configured online models (Gemini, Groq Llama 3.3, GitHub Models) with <strong>0ms waiting</strong>.
+          </div>
+          <label style="display:flex; align-items:center; gap:8px; font-size:12px; cursor:pointer; color:#34d399; font-weight:600;">
+            <input type="checkbox" id="modalLlmRoulette" /> <span>🎲 Enable LLM Roulette (Multi-Model Auto-Failover)</span>
+          </label>
+        </div>
       </div>
       <div class="modal-footer">
         <button class="btn" onclick="addCustomProvider()">+ Add Provider</button>
         <button class="btn btn-primary" onclick="saveProvidersModal()">Save & Apply</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- NEW PROJECT MODAL -->
+  <div class="modal-backdrop" id="newProjectModal">
+    <div class="modal" style="max-width: 520px;">
+      <div class="modal-header">
+        <h3 style="font-size:15px; font-weight:600; display:flex; align-items:center; gap:8px;">
+          <span>✨</span> Create New Project
+        </h3>
+        <button class="btn" onclick="closeNewProjectModal()">✕</button>
+      </div>
+      <div class="modal-body" style="display:flex; flex-direction:column; gap:16px; padding:18px 20px;">
+        <div style="font-size:12px; color:var(--text-muted); line-height:1.5;">
+          Enter a project name. QwenStudio will create the workspace directory, initialize AST context rules, and switch to it immediately ready for your prompt.
+        </div>
+        <div>
+          <label style="display:block; font-size:12px; font-weight:600; margin-bottom:6px; color:var(--text);">Project Name</label>
+          <input type="text" id="newProjectNameInput" class="form-input" placeholder="e.g. StatementLens" style="width:100%; box-sizing:border-box; padding:9px 12px; border-radius:6px; border:1px solid var(--border); background:var(--bg); color:var(--text); font-size:13px;" />
+        </div>
+        <div>
+          <label style="display:block; font-size:12px; font-weight:600; margin-bottom:6px; color:var(--text);">Parent Directory</label>
+          <div style="display:flex; gap:8px;">
+            <input type="text" id="newProjectParentInput" class="form-input" value="C:\Projects" style="flex:1; box-sizing:border-box; padding:9px 12px; border-radius:6px; border:1px solid var(--border); background:var(--bg); color:var(--text); font-size:13px;" />
+            <button class="btn" onclick="sendHost({action:'pickNewProjectParent'})" title="Browse Parent Folder">Browse…</button>
+          </div>
+        </div>
+        <div id="newProjectPreview" style="font-size:11px; color:var(--primary); font-family:monospace; background:rgba(68,147,248,0.08); border:1px solid rgba(68,147,248,0.2); padding:8px 12px; border-radius:6px;">
+          Will create & open: C:\Projects\...
+        </div>
+      </div>
+      <div class="modal-footer" style="padding:14px 20px; display:flex; justify-content:flex-end; gap:10px;">
+        <button class="btn" onclick="closeNewProjectModal()">Cancel</button>
+        <button class="btn btn-primary" id="btnSubmitNewProject" onclick="submitNewProject()" style="background:var(--primary); color:#fff; font-weight:600; padding:6px 16px;">Create & Open Project</button>
       </div>
     </div>
   </div>
@@ -997,6 +1052,7 @@
           updateAutoCompactUi();
           updateEngineUi();
           updateTestModeUi();
+          updateRouletteUi();
           break;
 
         case 'workspaceChanged':
@@ -1008,6 +1064,22 @@
           activeTabPath = null;
           renderEditorTabs();
           setEditorContent("// Workspace switched to " + currentWorkspace, "plaintext");
+          // Focus the prompt box ready for immediate user instructions
+          const promptInputEl = document.getElementById('promptInput');
+          if (promptInputEl) {
+            promptInputEl.value = '';
+            const folderName = currentWorkspace.split(/[\\/]/).filter(Boolean).pop() || 'workspace';
+            promptInputEl.placeholder = `Ask to build anything in ${folderName}... (Ctrl+Enter to send)`;
+            setTimeout(() => promptInputEl.focus(), 100);
+          }
+          break;
+
+        case 'newProjectParentSelected':
+          const parentInp = document.getElementById('newProjectParentInput');
+          if (parentInp) {
+            parentInp.value = msg.path;
+            updateNewProjectPreview();
+          }
           break;
 
         case 'fileTree':
@@ -1028,6 +1100,18 @@
           document.getElementById('editorStatusLabel').textContent = 'Saved ✓';
           setTimeout(() => { document.getElementById('editorStatusLabel').textContent = ''; }, 2000);
           break;
+
+        case 'sourceCopied': {
+          const btn = document.getElementById('copyAllSourceBtn');
+          if (btn) {
+            btn.textContent = msg.fileCount > 0 ? `✓ Copied (${msg.fileCount})` : 'No source files';
+            setTimeout(() => { btn.textContent = '📋 Copy All'; }, 2200);
+          }
+          if (msg.fileCount > 0) {
+            appendConsole('conBodyTools', `[CLIPBOARD] Copied ${msg.fileCount} source file(s) (${(msg.chars || 0).toLocaleString()} chars) to clipboard.`, 'sys');
+          }
+          break;
+        }
 
         case 'chatSessions':
           renderChatSessions(msg.sessions || []);
@@ -1061,6 +1145,18 @@
 
         case 'agentCompleted':
           setAgentBusy(false, 'Idle');
+          if (activeAssistantCard) {
+            const st = activeAssistantCard.querySelector('.live-status');
+            if (st) {
+              st.textContent = 'done';
+              st.style.color = 'var(--text-muted)';
+            }
+          }
+          activeAssistantCard = null;
+          activeThinkingEl = null;
+          activeTextEl = null;
+          activeToolInputBuffer = '';
+          liveStreamDeltaEl = null;
           if (msg.sessionId) {
             currentSessionId = msg.sessionId;
             document.getElementById('sessionBadge').textContent = msg.sessionId.substring(0, 8);
@@ -1070,6 +1166,18 @@
 
         case 'agentStopped':
           setAgentBusy(false, 'Stopped by user');
+          if (activeAssistantCard) {
+            const st = activeAssistantCard.querySelector('.live-status');
+            if (st) {
+              st.textContent = 'stopped';
+              st.style.color = 'var(--red)';
+            }
+          }
+          activeAssistantCard = null;
+          activeThinkingEl = null;
+          activeTextEl = null;
+          activeToolInputBuffer = '';
+          liveStreamDeltaEl = null;
           appendConsole('conBodyTools', `⏹ Agent stopped by user`, 'err');
           break;
 
@@ -1109,6 +1217,7 @@
           updateAutoCompactUi();
           updateEngineUi();
           updateTestModeUi();
+          updateRouletteUi();
           closeSettingsModal();
           break;
 
@@ -1320,6 +1429,16 @@
                 ? item.content.replace(/\s+/g, ' ').substring(0, 220)
                 : JSON.stringify(item.content).substring(0, 220);
               appendConsole('conBodyStream', `${statusIcon} ${preview}`, cls);
+
+              if (activeAssistantCard) {
+                const resPill = document.createElement('div');
+                resPill.className = 'tool-pill ' + (item.is_error ? 'error' : 'success');
+                resPill.style.fontSize = '11px';
+                resPill.style.marginTop = '4px';
+                resPill.style.color = item.is_error ? 'var(--red)' : 'var(--green)';
+                resPill.textContent = (item.is_error ? '❌ ' : '✔ ') + (typeof item.content === 'string' ? item.content.substring(0, 120) : 'Done');
+                activeAssistantCard.querySelector('.tools-container').appendChild(resPill);
+              }
             }
           });
         } else if (packet.type === 'result') {
@@ -1406,6 +1525,11 @@
       stream.scrollTop = stream.scrollHeight;
 
       input.value = '';
+      activeAssistantCard = null;
+      activeThinkingEl = null;
+      activeTextEl = null;
+      activeToolInputBuffer = '';
+      liveStreamDeltaEl = null;
       sendHost({ action: 'sendPrompt', prompt: text });
     }
 
@@ -1497,6 +1621,31 @@
       sendHost({ action: 'saveSettings', settings: studioSettings });
       const label = next === 'none' ? '⚡ Direct (No Tests)' : next === 'rigorous' ? '🛡 Rigorous Autonomous Testing' : '🧪 Fast Sanity Checks';
       addSystemNotice(`🔄 <strong>Verification Policy Changed:</strong> ${label}`);
+    }
+
+    function updateRouletteUi() {
+      if (!studioSettings) return;
+      const btn = document.getElementById('rouletteToggleBtn');
+      const on = studioSettings.LlmRouletteEnabled !== false;
+      if (btn) {
+        if (on) {
+          btn.innerHTML = '🎲 Roulette: ON';
+          btn.style.borderColor = '#10b981';
+          btn.style.color = '#34d399';
+        } else {
+          btn.innerHTML = '🎲 Roulette: OFF';
+          btn.style.borderColor = 'var(--border)';
+          btn.style.color = 'var(--text-muted)';
+        }
+      }
+    }
+
+    function toggleRouletteQuick() {
+      if (!studioSettings) return;
+      studioSettings.LlmRouletteEnabled = (studioSettings.LlmRouletteEnabled === false);
+      updateRouletteUi();
+      sendHost({ action: 'saveSettings', settings: studioSettings });
+      addSystemNotice(`🔄 <strong>LLM Roulette:</strong> ${studioSettings.LlmRouletteEnabled ? '<span style="color:#10b981; font-weight:700;">ACTIVE (Auto-failover on 429/503)</span>' : '<span style="color:var(--text-muted); font-weight:700;">OFF (Fixed Provider)</span>'}`);
     }
 
     function addSystemNotice(html) {
@@ -1722,6 +1871,9 @@
         radRig.checked = (testMode === 'rigorous');
       }
 
+      const rouletteEl = document.getElementById('modalLlmRoulette');
+      if (rouletteEl) rouletteEl.checked = studioSettings.LlmRouletteEnabled !== false;
+
       document.getElementById('settingsModal').classList.add('open');
     }
 
@@ -1771,12 +1923,58 @@
       else if (radRig && radRig.checked) studioSettings.TestMode = 'rigorous';
       else studioSettings.TestMode = 'fast';
 
+      const rouletteEl = document.getElementById('modalLlmRoulette');
+      if (rouletteEl) studioSettings.LlmRouletteEnabled = rouletteEl.checked;
+
       updateAutoCompactUi();
       updateEngineUi();
       updateTestModeUi();
+      updateRouletteUi();
 
       sendHost({ action: 'saveSettings', settings: studioSettings });
     }
+
+    /* ---------- New Project Modal ---------- */
+    function openNewProjectModal() {
+      const nameInp = document.getElementById('newProjectNameInput');
+      const parentInp = document.getElementById('newProjectParentInput');
+      nameInp.value = '';
+      if (!parentInp.value) parentInp.value = 'C:\\Projects';
+      updateNewProjectPreview();
+      document.getElementById('newProjectModal').classList.add('open');
+      setTimeout(() => nameInp.focus(), 80);
+    }
+
+    function closeNewProjectModal() {
+      document.getElementById('newProjectModal').classList.remove('open');
+    }
+
+    function updateNewProjectPreview() {
+      const name = document.getElementById('newProjectNameInput').value.trim();
+      let parent = document.getElementById('newProjectParentInput').value.trim() || 'C:\\Projects';
+      parent = parent.replace(/[\\/]+$/, '');
+      const full = name ? `${parent}\\${name}` : `${parent}\\...`;
+      document.getElementById('newProjectPreview').textContent = 'Will create & open: ' + full;
+    }
+
+    function submitNewProject() {
+      const name = document.getElementById('newProjectNameInput').value.trim();
+      let parent = document.getElementById('newProjectParentInput').value.trim() || 'C:\\Projects';
+      if (!name) {
+        alert('Please enter a project name.');
+        document.getElementById('newProjectNameInput').focus();
+        return;
+      }
+      closeNewProjectModal();
+      sendHost({ action: 'newProject', name: name, parentDir: parent });
+    }
+
+    document.getElementById('newProjectNameInput')?.addEventListener('input', updateNewProjectPreview);
+    document.getElementById('newProjectParentInput')?.addEventListener('input', updateNewProjectPreview);
+    document.getElementById('newProjectNameInput')?.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') submitNewProject();
+      if (e.key === 'Escape') closeNewProjectModal();
+    });
 
     function escapeHtml(str) {
       if (!str) return '';
