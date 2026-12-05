@@ -1,4 +1,4 @@
-using System.Diagnostics;
+﻿using System.Diagnostics;
 using System.Net.Http;
 using System.Text;
 using System.Text.Json;
@@ -22,7 +22,29 @@ public sealed class MainForm : Form
     private readonly AstService _astService = new();
     private readonly NativeAgentEngine _nativeAgentEngine;
 
-    private string _currentWorkspace = @"C:\Users\Bart\Projects\webcontacts";
+    private string _currentWorkspace = DefaultWorkspaceRoot;
+
+    /// <summary>
+    /// Machine-independent fallback workspace root. Replaces the hardcoded C:\Projects and
+    /// C:\Users\Bart\... defaults that made the app unusable on any other machine.
+    /// </summary>
+    public static string DefaultWorkspaceRoot { get; } = ResolveDefaultWorkspaceRoot();
+
+    private static string ResolveDefaultWorkspaceRoot()
+    {
+        var profile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        foreach (var candidate in new[]
+        {
+            Path.Combine(profile, "Projects"),
+            Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments),
+            Path.GetTempPath()
+        })
+        {
+            if (!string.IsNullOrWhiteSpace(candidate) && Directory.Exists(candidate))
+                return candidate;
+        }
+        return profile;
+    }
     private string? _currentSessionId;
     private StudioSettings _settings;
 
@@ -55,7 +77,7 @@ public sealed class MainForm : Form
         }
         else if (!Directory.Exists(_currentWorkspace))
         {
-            _currentWorkspace = @"C:\Projects";
+            _currentWorkspace = DefaultWorkspaceRoot;
         }
 
         _proxy = new InFlightContextProxy("http://127.0.0.1:8081", 8082)
@@ -159,7 +181,7 @@ public sealed class MainForm : Form
                     var parentDir = json?["parentDir"]?.GetValue<string>()?.Trim();
                     if (string.IsNullOrWhiteSpace(parentDir) || !Directory.Exists(parentDir))
                     {
-                        parentDir = @"C:\Projects";
+                        parentDir = DefaultWorkspaceRoot;
                     }
                     if (!Directory.Exists(parentDir))
                     {
@@ -189,7 +211,7 @@ public sealed class MainForm : Form
                 case "pickNewProjectParent":
                     using (var parentDialog = new FolderBrowserDialog())
                     {
-                        parentDialog.SelectedPath = Directory.Exists(@"C:\Projects") ? @"C:\Projects" : _currentWorkspace;
+                        parentDialog.SelectedPath = Directory.Exists(DefaultWorkspaceRoot) ? DefaultWorkspaceRoot : _currentWorkspace;
                         parentDialog.Description = "Select Parent Directory for New Projects";
                         if (parentDialog.ShowDialog() == DialogResult.OK && !string.IsNullOrWhiteSpace(parentDialog.SelectedPath))
                         {
@@ -229,15 +251,37 @@ public sealed class MainForm : Form
 
                 case "sendPrompt":
                     var prompt = json?["prompt"]?.GetValue<string>();
-                    if (!string.IsNullOrWhiteSpace(prompt))
+                    JsonArray? imageNodes = null;
+                    try
+                    {
+                        imageNodes = json?["images"]?.AsArray();
+                    }
+                    catch
+                    {
+                        imageNodes = null;
+                    }
+
+                    var (savedImages, imageWarnings) = ImageAttachmentStore.SaveAll(_currentWorkspace, imageNodes);
+                    foreach (var warning in imageWarnings)
+                    {
+                        PostToUi(new { type = "imageAttachmentWarning", message = warning });
+                    }
+
+                    if (!string.IsNullOrWhiteSpace(prompt) || savedImages.Count > 0)
                     {
                         if (_settings.AgentEngine == "native")
                         {
-                            _ = Task.Run(async () => await RunNativePromptAsync(prompt).ConfigureAwait(false));
+                            var nativePrompt = string.IsNullOrWhiteSpace(prompt)
+                                ? "Inspect the attached screenshot of the running project, describe what you see, and identify anything that looks broken."
+                                : prompt;
+                            var imgs = savedImages;
+                            _ = Task.Run(async () => await RunNativePromptAsync(nativePrompt, imgs).ConfigureAwait(false));
                         }
                         else
                         {
-                            _ = Task.Run(async () => await RunQwenPromptAsync(prompt).ConfigureAwait(false));
+                            var cliPrompt = ImageAttachmentStore.BuildCliPrompt(prompt ?? "", savedImages);
+                            var cliImages = savedImages;
+                            _ = Task.Run(async () => await RunQwenPromptAsync(cliPrompt, cliImages).ConfigureAwait(false));
                         }
                     }
                     break;
@@ -381,7 +425,7 @@ public sealed class MainForm : Form
     {
         using var dialog = new FolderBrowserDialog
         {
-            SelectedPath = Directory.Exists(_currentWorkspace) ? _currentWorkspace : @"C:\Projects",
+            SelectedPath = Directory.Exists(_currentWorkspace) ? _currentWorkspace : DefaultWorkspaceRoot,
             Description = "Select Project Workspace Folder",
             UseDescriptionForTitle = true
         };
@@ -593,7 +637,7 @@ public sealed class MainForm : Form
     {
         if (fullPath.EndsWith(".tmp", StringComparison.OrdinalIgnoreCase)) return true;
         var parts = fullPath.Split(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
-        return parts.Any(p => p is ".git" or "node_modules" or "bin" or "obj" or ".vs" or ".qwen" or "__pycache__");
+        return parts.Any(p => p is ".git" or "node_modules" or "bin" or "obj" or ".vs" or ".qwen" or ".qwenstudio" or "__pycache__");
     }
 
     private void SendFileTree()
@@ -614,7 +658,7 @@ public sealed class MainForm : Form
             foreach (var dir in Directory.GetDirectories(current).OrderBy(Path.GetFileName))
             {
                 var name = Path.GetFileName(dir);
-                if (name is ".git" or "node_modules" or "bin" or "obj" or ".vs" or ".qwen" or "__pycache__")
+                if (name is ".git" or "node_modules" or "bin" or "obj" or ".vs" or ".qwen" or ".qwenstudio" or "__pycache__")
                     continue;
 
                 output.Add(new
@@ -796,7 +840,23 @@ public sealed class MainForm : Form
     {
         try
         {
-            File.WriteAllText(path, content, new UTF8Encoding(false));
+            var fullPath = Path.IsPathRooted(path)
+                ? Path.GetFullPath(path)
+                : Path.GetFullPath(Path.Combine(_currentWorkspace, path));
+
+            var root = Path.GetFullPath(_currentWorkspace);
+            var rootWithSep = root.EndsWith(Path.DirectorySeparatorChar.ToString())
+                ? root
+                : root + Path.DirectorySeparatorChar;
+
+            if (!fullPath.Equals(root, StringComparison.OrdinalIgnoreCase)
+                && !fullPath.StartsWith(rootWithSep, StringComparison.OrdinalIgnoreCase))
+            {
+                PostToUi(new { type = "error", message = $"Refused to save outside the workspace: {path}" });
+                return;
+            }
+
+            File.WriteAllText(fullPath, content, new UTF8Encoding(false));
             PostToUi(new { type = "fileSaved", path });
         }
         catch (Exception ex)
@@ -968,9 +1028,27 @@ public sealed class MainForm : Form
                     if (type == "user" && string.IsNullOrEmpty(subtype))
                     {
                         var text = node?["message"]?["parts"]?[0]?["text"]?.GetValue<string>();
-                        if (!string.IsNullOrWhiteSpace(text))
+
+                        // Screenshots attached in chat are resolved by the CLI into inline data parts.
+                        var images = new List<string>();
+                        var userParts = node?["message"]?["parts"]?.AsArray();
+                        if (userParts != null)
                         {
-                            messages.Add(new { role = "user", text });
+                            foreach (var p in userParts)
+                            {
+                                var inline = p?["inlineData"] ?? p?["inline_data"];
+                                var mime = inline?["mimeType"]?.GetValue<string>() ?? inline?["mime_type"]?.GetValue<string>();
+                                var data = inline?["data"]?.GetValue<string>();
+                                if (!string.IsNullOrWhiteSpace(mime) && !string.IsNullOrWhiteSpace(data))
+                                {
+                                    images.Add($"data:{mime};base64,{data}");
+                                }
+                            }
+                        }
+
+                        if (!string.IsNullOrWhiteSpace(text) || images.Count > 0)
+                        {
+                            messages.Add(new { role = "user", text, images });
                         }
                     }
                     else if (type == "assistant")
@@ -1035,6 +1113,60 @@ public sealed class MainForm : Form
             cachedTokens = _lastKnownNPrompt
         });
 
+        // Native Engine mode: compact the in-memory agent history directly. Shelling out to the
+        // Qwen CLI here would either fork a second, divergent session or fail outright when node
+        // is not installed, so the CLI path below is only for the CLI engine.
+        if (_settings.AgentEngine == "native")
+        {
+            try
+            {
+                var activeProfile = _settings.Providers.FirstOrDefault(p => p.Id == _settings.ActiveProviderId)
+                                    ?? _settings.Providers.First();
+
+                var summary = await _nativeAgentEngine.CompactSessionAsync(
+                    _currentWorkspace, activeProfile, _settings, CancellationToken.None).ConfigureAwait(false);
+
+                if (!string.IsNullOrWhiteSpace(summary))
+                {
+                    _lastKnownNPrompt = 0;
+                    var summaryLength = summary.Length;
+                    BeginInvoke(() =>
+                    {
+                        PostToUi(new
+                        {
+                            type = "compactionComplete",
+                            trigger = triggerReason,
+                            engine = "native",
+                            summaryChars = summaryLength
+                        });
+                        SendFileTree();
+                        SendChatSessions();
+                    });
+                }
+                else
+                {
+                    BeginInvoke(() => PostToUi(new
+                    {
+                        type = "compactionAborted",
+                        message = "Nothing to compact yet — this session has too few turns."
+                    }));
+                }
+            }
+            catch (OperationCanceledException)
+            {
+                BeginInvoke(() => PostToUi(new { type = "compactionAborted", message = "Compaction was cancelled." }));
+            }
+            catch (Exception ex)
+            {
+                BeginInvoke(() => PostToUi(new { type = "compactionAborted", message = $"Native compaction failed: {ex.Message}" }));
+            }
+            finally
+            {
+                _isCompacting = false;
+            }
+            return;
+        }
+
         const string summaryPrompt =
             "Generate a concise, factual PROJECT_SUMMARY.md in the project root containing:\n" +
             "1. Current Architecture & Completed Features\n" +
@@ -1046,7 +1178,7 @@ public sealed class MainForm : Form
         await RunQwenPromptAsync(summaryPrompt);
     }
 
-    private async Task RunQwenPromptAsync(string prompt)
+    private async Task RunQwenPromptAsync(string prompt, IReadOnlyList<SavedImage>? images = null)
     {
         StopActiveQwenProcess();
         _userCancelled = false;
@@ -1146,7 +1278,8 @@ public sealed class MainForm : Form
             type = "agentStarted",
             prompt,
             provider = activeProfile.Name,
-            model = activeProfile.Model
+            model = activeProfile.Model,
+            imageCount = images?.Count ?? 0
         });
 
         try
@@ -1269,7 +1402,7 @@ public sealed class MainForm : Form
         }
     }
 
-    private async Task RunNativePromptAsync(string prompt)
+    private async Task RunNativePromptAsync(string prompt, IReadOnlyList<SavedImage>? images = null)
     {
         StopActiveQwenProcess();
         _userCancelled = false;
@@ -1278,7 +1411,10 @@ public sealed class MainForm : Form
         var activeProfile = _settings.Providers.FirstOrDefault(p => p.Id == _settings.ActiveProviderId)
                             ?? _settings.Providers.First();
 
-        await _nativeAgentEngine.RunPromptAsync(_currentWorkspace, prompt, activeProfile, _settings);
+        // Keep the engine's write sandbox in step with the saved settings on every prompt.
+        _nativeAgentEngine.AllowWritesOutsideWorkspace = _settings.AllowWritesOutsideWorkspace;
+
+        await _nativeAgentEngine.RunPromptAsync(_currentWorkspace, prompt, activeProfile, _settings, images);
         SendFileTree();
         SendChatSessions();
     }
@@ -1605,13 +1741,19 @@ public sealed class StudioSettings
     public string AgentEngine { get; set; } = "qwen-cli";
     public string TestMode { get; set; } = "fast"; // "none" | "fast" | "rigorous"
     public string ActiveProviderId { get; set; } = "local-qwen38-q4";
-    public string? LastWorkspace { get; set; } = @"C:\Users\Bart\Projects\webcontacts";
+    public string? LastWorkspace { get; set; }
     public string? LastSessionId { get; set; }
     public bool AutoCompact { get; set; } = true;
     public int AutoCompactThreshold { get; set; } = 65000;
     public bool InFlightPruningEnabled { get; set; } = true;
     public int InFlightPruningThreshold { get; set; } = 40000;
     public bool LlmRouletteEnabled { get; set; } = true;
+
+    /// <summary>
+    /// When false (the default), write_file / edit_file refuse any path that resolves outside the
+    /// current workspace. Flip to true only if you deliberately want the agent editing elsewhere.
+    /// </summary>
+    public bool AllowWritesOutsideWorkspace { get; set; } = false;
     public List<ProviderProfile> Providers { get; set; } = new();
 
     public static StudioSettings CreateDefault() => new()

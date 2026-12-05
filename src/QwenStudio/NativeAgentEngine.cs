@@ -1,4 +1,4 @@
-using System.Diagnostics;
+﻿using System.Diagnostics;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
@@ -19,6 +19,12 @@ public sealed class NativeAgentEngine : IDisposable
 
     public bool IsRunning => _isRunning;
     public string? CurrentSessionId => _currentSessionId;
+
+    /// <summary>
+    /// Mirrors StudioSettings.AllowWritesOutsideWorkspace. The engine deliberately holds no
+    /// settings object, so MainForm pushes this flag across before each prompt runs.
+    /// </summary>
+    public bool AllowWritesOutsideWorkspace { get; set; }
 
     private static string GetNativeSessionPath(string workspace) =>
         Path.Combine(workspace, ".qwen", "native-session.json");
@@ -78,15 +84,15 @@ public sealed class NativeAgentEngine : IDisposable
                     var role = clone["role"]?.GetValue<string>();
                     if (role == "user")
                     {
-                        var text = clone["content"]?.GetValue<string>() ?? "";
-                        if (!string.IsNullOrWhiteSpace(text))
+                        var (text, images) = ReadMessageContent(clone["content"]);
+                        if (!string.IsNullOrWhiteSpace(text) || images.Count > 0)
                         {
-                            uiMessages.Add(new { role = "user", text });
+                            uiMessages.Add(new { role = "user", text, images });
                         }
                     }
                     else if (role == "assistant")
                     {
-                        var text = clone["content"]?.GetValue<string>() ?? "";
+                        var (text, _) = ReadMessageContent(clone["content"]);
                         var thinking = clone["reasoning_content"]?.GetValue<string>() ?? "";
                         var tools = new List<object>();
                         if (clone["tool_calls"] is JsonArray tcs)
@@ -155,11 +161,191 @@ public sealed class NativeAgentEngine : IDisposable
         }
     }
 
+    /// <summary>
+    /// Native-engine context compaction. Asks the active model to distil the live conversation
+    /// into PROJECT_SUMMARY.md, refreshes the repo map, then truncates the in-memory history to
+    /// [system, summary] so the next turn starts from a small, high-signal prefix.
+    /// Returns the summary markdown, or null when there was nothing worth compacting.
+    /// </summary>
+    public async Task<string?> CompactSessionAsync(
+        string workspace,
+        ProviderProfile profile,
+        StudioSettings settings,
+        CancellationToken ct = default)
+    {
+        if (_isRunning) return null;
+
+        List<JsonObject> transcript;
+        lock (_messageHistory)
+        {
+            if (_messageHistory.Count < 3) return null;
+            transcript = _messageHistory
+                .Where(m => m["role"]?.GetValue<string>() != "system")
+                .Select(m => JsonNode.Parse(m.ToJsonString())!.AsObject())
+                .ToList();
+        }
+
+        if (transcript.Count == 0) return null;
+
+        transcript.Add(new JsonObject
+        {
+            ["role"] = "user",
+            ["content"] =
+                "You are compacting a long agent session so it can continue with a fresh context window.\n" +
+                "Distil the conversation above into the markdown body of a PROJECT_SUMMARY.md file.\n" +
+                "Sections, in this order:\n" +
+                "1. Current Architecture & Completed Features\n" +
+                "2. Working File Tree & Tech Stack\n" +
+                "3. Unfinished Items / Known Bugs\n" +
+                "4. Exact Next Steps to Execute\n" +
+                "Be factual and terse. Output only the markdown document — no preamble and no wrapping code fence."
+        });
+
+        var summary = await SendCompactSummaryTurnAsync(transcript, profile, settings, ct);
+        if (string.IsNullOrWhiteSpace(summary)) return null;
+
+        summary = StripOuterCodeFence(summary.Trim());
+
+        try
+        {
+            File.WriteAllText(Path.Combine(workspace, "PROJECT_SUMMARY.md"), summary, Encoding.UTF8);
+        }
+        catch { }
+
+        // Refresh the architectural map so the rebuilt system prompt carries current symbols.
+        try
+        {
+            var repoMap = _astService.GenerateWorkspaceRepoMap(workspace);
+            if (!string.IsNullOrWhiteSpace(repoMap))
+            {
+                File.WriteAllText(Path.Combine(workspace, "WORKSPACE_SKELETON.md"), repoMap, Encoding.UTF8);
+            }
+        }
+        catch { }
+
+        lock (_messageHistory)
+        {
+            var systemMsg = _messageHistory.FirstOrDefault(m => m["role"]?.GetValue<string>() == "system");
+            _messageHistory.Clear();
+            if (systemMsg != null) _messageHistory.Add(systemMsg);
+            _messageHistory.Add(new JsonObject
+            {
+                ["role"] = "user",
+                ["content"] =
+                    "[Context compacted]\n" +
+                    "The earlier session was summarised into PROJECT_SUMMARY.md at the project root. " +
+                    "Treat the summary below as established fact and continue from it.\n\n" + summary
+            });
+        }
+
+        SaveSessionToDisk(workspace);
+        return summary;
+    }
+
+    /// <summary>
+    /// One-shot, tool-less chat completion used by compaction. Kept separate from
+    /// DispatchTurnAsync so a summarisation request can never mutate files mid-compact.
+    /// </summary>
+    private async Task<string?> SendCompactSummaryTurnAsync(
+        List<JsonObject> transcript,
+        ProviderProfile profile,
+        StudioSettings settings,
+        CancellationToken ct)
+    {
+        var apiKey = ResolveApiKey(profile, settings);
+        if (!profile.IsLocal && string.IsNullOrWhiteSpace(apiKey)) return null;
+
+        var msgArray = new JsonArray();
+        foreach (var m in transcript)
+        {
+            if (m["role"]?.GetValue<string>() == "system") continue;
+            var cloned = JsonNode.Parse(m.ToJsonString()) as JsonObject;
+            if (cloned == null) continue;
+            if (!profile.IsLocal)
+            {
+                cloned.Remove("reasoning_content");
+                cloned.Remove("tool_calls");
+            }
+            msgArray.Add(cloned);
+        }
+
+        var payload = new JsonObject
+        {
+            ["model"] = profile.Model,
+            ["messages"] = msgArray,
+            ["max_tokens"] = 1500,
+            ["temperature"] = 0.1,
+            ["stream"] = true
+        };
+        if (profile.IsLocal) payload["cache_prompt"] = true;
+
+        var request = new HttpRequestMessage(HttpMethod.Post, GetEndpointForProfile(profile));
+        request.Content = new StringContent(payload.ToJsonString(), Encoding.UTF8, "application/json");
+        if (!string.IsNullOrWhiteSpace(apiKey) && apiKey != "local-no-key-needed")
+        {
+            request.Headers.Add("Authorization", $"Bearer {apiKey}");
+        }
+
+        using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        timeoutCts.CancelAfter(TimeSpan.FromSeconds(120));
+
+        using var response = await _httpClient.SendAsync(
+            request, HttpCompletionOption.ResponseHeadersRead, timeoutCts.Token);
+
+        if (!response.IsSuccessStatusCode)
+        {
+            var err = await response.Content.ReadAsStringAsync(ct);
+            PostThinkingChunk($"\n❌ [Compaction] {profile.Name} returned {(int)response.StatusCode}: {SliceDiagnosticOutput(err, 5, 5)}\n");
+            return null;
+        }
+
+        var sb = new StringBuilder();
+        await using var stream = await response.Content.ReadAsStreamAsync(ct);
+        using var reader = new StreamReader(stream, Encoding.UTF8);
+
+        while (!reader.EndOfStream && !ct.IsCancellationRequested)
+        {
+            var line = await reader.ReadLineAsync(ct);
+            if (string.IsNullOrWhiteSpace(line) || !line.StartsWith("data: ")) continue;
+
+            var data = line.Substring(6).Trim();
+            if (data == "[DONE]") break;
+
+            try
+            {
+                var node = JsonNode.Parse(data);
+                var delta = node?["choices"]?[0]?["delta"];
+                var text = delta?["content"]?.GetValue<string?>();
+                if (!string.IsNullOrEmpty(text)) sb.Append(text);
+            }
+            catch { }
+        }
+
+        return sb.Length == 0 ? null : sb.ToString();
+    }
+
+    private static string StripOuterCodeFence(string text)
+    {
+        if (!text.StartsWith("```")) return text;
+
+        var firstBreak = text.IndexOf('\n');
+        if (firstBreak < 0) return text;
+
+        var body = text.Substring(firstBreak + 1);
+        var fence = body.LastIndexOf("```", StringComparison.Ordinal);
+        if (fence >= 0 && body.Substring(fence + 3).Trim().Length == 0)
+        {
+            body = body.Substring(0, fence);
+        }
+        return body.Trim();
+    }
+
     public async Task RunPromptAsync(
         string workspace,
         string prompt,
         ProviderProfile profile,
-        StudioSettings settings)
+        StudioSettings settings,
+        IReadOnlyList<SavedImage>? images = null)
     {
         if (_isRunning) Stop();
 
@@ -203,7 +389,8 @@ public sealed class NativeAgentEngine : IDisposable
             type = "agentStarted",
             prompt,
             provider = profile.Name + " (Native Engine)",
-            model = profile.Model
+            model = profile.Model,
+            imageCount = images?.Count ?? 0
         });
 
         try
@@ -215,11 +402,7 @@ public sealed class NativeAgentEngine : IDisposable
                     _messageHistory.Add(BuildSystemMessage(workspace, settings.TestMode));
                 }
 
-                _messageHistory.Add(new JsonObject
-                {
-                    ["role"] = "user",
-                    ["content"] = prompt
-                });
+                _messageHistory.Add(BuildUserMessage(prompt, images));
             }
 
             int turnCount = 0;
@@ -428,6 +611,72 @@ public sealed class NativeAgentEngine : IDisposable
         }
     }
 
+    /// <summary>
+    /// Builds an OpenAI-compatible user message. With attached images the content becomes a
+    /// multimodal parts array ([text, image_url...]) which llama-server (mmproj), OpenAI,
+    /// Groq, GitHub Models and DeepSeek all accept. Without images it stays a plain string
+    /// so the local llama-server KV-cache prefix behaviour for text-only turns is untouched.
+    /// </summary>
+    private static JsonObject BuildUserMessage(string prompt, IReadOnlyList<SavedImage>? images)
+    {
+        var msg = new JsonObject { ["role"] = "user" };
+
+        if (images == null || images.Count == 0)
+        {
+            msg["content"] = prompt;
+            return msg;
+        }
+
+        var parts = new JsonArray
+        {
+            new JsonObject { ["type"] = "text", ["text"] = prompt }
+        };
+
+        foreach (var img in images)
+        {
+            parts.Add(new JsonObject
+            {
+                ["type"] = "image_url",
+                ["image_url"] = new JsonObject { ["url"] = img.DataUrl }
+            });
+        }
+
+        msg["content"] = parts;
+        return msg;
+    }
+
+    /// <summary>
+    /// Flattens a stored message's content (plain string OR multimodal parts array) into
+    /// displayable text plus the image data URLs it carries.
+    /// </summary>
+    private static (string Text, List<string> Images) ReadMessageContent(JsonNode? content)
+    {
+        var images = new List<string>();
+        if (content == null) return ("", images);
+
+        if (content is JsonArray arr)
+        {
+            var sb = new StringBuilder();
+            foreach (var part in arr)
+            {
+                var type = part?["type"]?.GetValue<string>();
+                if (type == "text")
+                {
+                    sb.Append(part?["text"]?.GetValue<string>());
+                }
+                else if (type == "image_url")
+                {
+                    var url = part?["image_url"]?["url"]?.GetValue<string>();
+                    if (!string.IsNullOrWhiteSpace(url)) images.Add(url!);
+                }
+            }
+            return (sb.ToString(), images);
+        }
+
+        try { return (content.GetValue<string>() ?? "", images); }
+        catch { return ("", images); }
+    }
+
     private JsonObject BuildSystemMessage(string workspace, string testMode)
     {
         var sb = new StringBuilder();
@@ -440,6 +689,7 @@ public sealed class NativeAgentEngine : IDisposable
         sb.AppendLine("3. When editing files, prefer `edit_file` with exact `old_string` and `new_string` blocks. Ensure `old_string` matches exact indentation and whitespace.");
         sb.AppendLine("4. MANDATORY TOOL USE FOR FILE OPERATIONS: You are an autonomous agent with direct disk access. When the user asks you to create, generate, or build code, you MUST invoke the `write_file` or `edit_file` tool. NEVER output raw file implementations in markdown code blocks in your chat response without writing them to disk. The user expects actual files on disk.");
         sb.AppendLine("5. BATCH TOOL CALLS FOR SPEED: When inspecting multiple files, issue parallel `read_file` calls in a single turn. When fixing multiple issues in the same file, group related edits cleanly instead of making many tiny single-line round-trips.");
+        sb.AppendLine("6. SCREENSHOTS & IMAGES: The user frequently pastes screenshots of the running app directly into chat. Attached images arrive as multimodal parts on the user message. Treat them as ground truth for visual state (layout bugs, wrong text, broken styling, console errors visible on screen) and tie every observation back to a concrete file/line before editing. Screenshots are also saved under `.qwenstudio/screenshots/` in the workspace; reference that path if you need to re-open one. If an attached image renders as unreadable, say so instead of inventing what it shows.");
         sb.AppendLine();
 
         // Direct injection of repository map into active prompt context
@@ -554,15 +804,16 @@ public sealed class NativeAgentEngine : IDisposable
                 ["function"] = new JsonObject
                 {
                     ["name"] = "edit_file",
-                    ["description"] = "Perform an exact string replacement in a file. `old_string` must match existing code including whitespace and indentation.",
+                    ["description"] = "Perform an exact string replacement in a file. `old_string` must match existing code including whitespace and indentation. If `old_string` matches more than one location the call fails; widen the context or pass replace_all=true to replace every occurrence deliberately.",
                     ["parameters"] = new JsonObject
                     {
                         ["type"] = "object",
                         ["properties"] = new JsonObject
                         {
                             ["file_path"] = new JsonObject { ["type"] = "string", ["description"] = "Path to the file to edit." },
-                            ["old_string"] = new JsonObject { ["type"] = "string", ["description"] = "The exact existing code to be replaced." },
-                            ["new_string"] = new JsonObject { ["type"] = "string", ["description"] = "The replacement code." }
+                            ["old_string"] = new JsonObject { ["type"] = "string", ["description"] = "The exact existing code to be replaced. Must be unique in the file unless replace_all is true." },
+                            ["new_string"] = new JsonObject { ["type"] = "string", ["description"] = "The replacement code." },
+                            ["replace_all"] = new JsonObject { ["type"] = "boolean", ["description"] = "Set true to replace every occurrence of old_string. Defaults to false." }
                         },
                         ["required"] = new JsonArray { "file_path", "old_string", "new_string" }
                     }
@@ -594,15 +845,16 @@ public sealed class NativeAgentEngine : IDisposable
                 ["function"] = new JsonObject
                 {
                     ["name"] = "grep_search",
-                    ["description"] = "Fast regex or text search across workspace files.",
+                    ["description"] = "Fast regex search across workspace files (case-insensitive). The query is treated as a regular expression; if it is not valid regex it falls back to a literal substring search.",
                     ["parameters"] = new JsonObject
                     {
                         ["type"] = "object",
                         ["properties"] = new JsonObject
                         {
-                            ["query"] = new JsonObject { ["type"] = "string", ["description"] = "Text or regex pattern to search for." },
+                            ["query"] = new JsonObject { ["type"] = "string", ["description"] = "Regular expression (or plain text) to search for." },
                             ["path"] = new JsonObject { ["type"] = "string", ["description"] = "Subdirectory to search in (defaults to workspace root)." },
-                            ["include"] = new JsonObject { ["type"] = "string", ["description"] = "Optional file glob filter, e.g. '*.cs' or '*.js'." }
+                            ["include"] = new JsonObject { ["type"] = "string", ["description"] = "Optional file glob filter, e.g. '*.cs' or '*.js'." },
+                            ["max_results"] = new JsonObject { ["type"] = "integer", ["description"] = "Maximum number of matching lines to return (default 50, hard cap 500)." }
                         },
                         ["required"] = new JsonArray { "query" }
                     }
@@ -1162,10 +1414,11 @@ public sealed class NativeAgentEngine : IDisposable
                 {
                     var filePath = args?["file_path"]?.GetValue<string?>();
                     var content = args?["content"]?.GetValue<string?>();
-                    if (string.IsNullOrWhiteSpace(filePath)) return (false, "Error: file_path argument required.");
                     if (content == null) return (false, "Error: content argument required.");
 
-                    var fullPath = Path.IsPathRooted(filePath) ? filePath : Path.Combine(workspace, filePath);
+                    if (!TryResolveSafePath(workspace, filePath, AllowWritesOutsideWorkspace, out var fullPath, out var pathErr))
+                        return (false, pathErr);
+
                     Directory.CreateDirectory(Path.GetDirectoryName(fullPath)!);
                     await File.WriteAllTextAsync(fullPath, content, Encoding.UTF8, ct);
                     return (true, $"File '{Path.GetFileName(filePath)}' written successfully ({content.Length:N0} characters).");
@@ -1177,20 +1430,44 @@ public sealed class NativeAgentEngine : IDisposable
                     var oldString = args?["old_string"]?.GetValue<string?>();
                     var newString = args?["new_string"]?.GetValue<string?>();
 
-                    if (string.IsNullOrWhiteSpace(filePath)) return (false, "Error: file_path argument required.");
-                    if (oldString == null || newString == null) return (false, "Error: old_string and new_string required.");
+                    // Tolerate models that emit "true"/"false" strings instead of real JSON booleans.
+                    bool replaceAll = false;
+                    try { replaceAll = args?["replace_all"]?.GetValue<bool>() ?? false; }
+                    catch
+                    {
+                        var raw = args?["replace_all"]?.ToString();
+                        replaceAll = string.Equals(raw, "true", StringComparison.OrdinalIgnoreCase) || raw == "1";
+                    }
 
-                    var fullPath = Path.IsPathRooted(filePath) ? filePath : Path.Combine(workspace, filePath);
+                    if (oldString == null || newString == null) return (false, "Error: old_string and new_string required.");
+                    if (oldString.Length == 0) return (false, "Error: old_string must not be empty.");
+
+                    if (!TryResolveSafePath(workspace, filePath, AllowWritesOutsideWorkspace, out var fullPath, out var pathErr))
+                        return (false, pathErr);
+
                     if (!File.Exists(fullPath)) return (false, $"Error: File '{filePath}' does not exist.");
 
                     var fileContent = await File.ReadAllTextAsync(fullPath, ct);
+                    var fileName = Path.GetFileName(filePath);
 
-                    // 1. Exact match
-                    if (fileContent.Contains(oldString))
+                    // 1. Exact match — replace only when unambiguous, otherwise fail loudly instead of
+                    //    silently rewriting every occurrence of a repeated block.
+                    int exactMatches = CountOccurrences(fileContent, oldString);
+                    if (exactMatches == 1)
                     {
                         fileContent = fileContent.Replace(oldString, newString);
                         await File.WriteAllTextAsync(fullPath, fileContent, Encoding.UTF8, ct);
-                        return (true, $"Successfully replaced targeted code block in '{Path.GetFileName(filePath)}'.");
+                        return (true, $"Successfully replaced 1 occurrence in '{fileName}'.");
+                    }
+                    if (exactMatches > 1 && !replaceAll)
+                    {
+                        return (false, $"Error: `old_string` matches {exactMatches} locations in '{fileName}' and was NOT replaced. Widen old_string with more surrounding context so it is unique, or pass replace_all: true to replace all {exactMatches} occurrences deliberately.");
+                    }
+                    if (exactMatches > 1)
+                    {
+                        fileContent = fileContent.Replace(oldString, newString);
+                        await File.WriteAllTextAsync(fullPath, fileContent, Encoding.UTF8, ct);
+                        return (true, $"Successfully replaced all {exactMatches} occurrences in '{fileName}' (replace_all was set).");
                     }
 
                     // 2. CRLF vs LF normalized match
@@ -1198,15 +1475,26 @@ public sealed class NativeAgentEngine : IDisposable
                     var normOld = oldString.Replace("\r\n", "\n");
                     var normNew = newString.Replace("\r\n", "\n");
 
-                    if (normFile.Contains(normOld))
+                    int normMatches = CountOccurrences(normFile, normOld);
+                    if (normMatches == 1)
                     {
                         normFile = normFile.Replace(normOld, normNew);
                         // Restore Windows CRLF
                         await File.WriteAllTextAsync(fullPath, normFile.Replace("\n", "\r\n"), Encoding.UTF8, ct);
-                        return (true, $"Successfully replaced code block in '{Path.GetFileName(filePath)}' (newline-normalized).");
+                        return (true, $"Successfully replaced 1 occurrence in '{fileName}' (newline-normalized).");
+                    }
+                    if (normMatches > 1 && !replaceAll)
+                    {
+                        return (false, $"Error: `old_string` matches {normMatches} locations in '{fileName}' (after newline normalization) and was NOT replaced. Widen old_string with more surrounding context so it is unique, or pass replace_all: true to replace all {normMatches} occurrences deliberately.");
+                    }
+                    if (normMatches > 1)
+                    {
+                        normFile = normFile.Replace(normOld, normNew);
+                        await File.WriteAllTextAsync(fullPath, normFile.Replace("\n", "\r\n"), Encoding.UTF8, ct);
+                        return (true, $"Successfully replaced all {normMatches} occurrences in '{fileName}' (newline-normalized, replace_all was set).");
                     }
 
-                    return (false, $"Error: `old_string` was not found in '{Path.GetFileName(filePath)}'. Inspect the file lines first using `read_file` to ensure exact whitespace match.");
+                    return (false, $"Error: `old_string` was not found in '{fileName}'. Inspect the file lines first using `read_file` to ensure exact whitespace match.");
                 }
 
                 case "run_command":
@@ -1277,34 +1565,77 @@ public sealed class NativeAgentEngine : IDisposable
 
                     if (string.IsNullOrWhiteSpace(query)) return (false, "Error: query required.");
 
+                    int maxResults;
+                    try { maxResults = args?["max_results"]?.GetValue<int>() ?? 50; }
+                    catch { maxResults = 50; }
+                    maxResults = Math.Clamp(maxResults < 1 ? 50 : maxResults, 1, 500);
+
+                    const int perFileCap = 10;
+
+                    // The tool has always been advertised as regex-capable; honour that.
+                    // Invalid patterns degrade to a literal substring search rather than an error.
+                    Regex? regex = null;
+                    try { regex = new Regex(query, RegexOptions.Compiled | RegexOptions.IgnoreCase, TimeSpan.FromSeconds(2)); }
+                    catch (ArgumentException) { regex = null; }
+
                     var searchDir = string.IsNullOrWhiteSpace(relPath) ? workspace : Path.Combine(workspace, relPath);
                     if (!Directory.Exists(searchDir)) return (false, $"Error: Directory '{relPath}' does not exist.");
 
                     var results = new List<string>();
+                    bool truncated = false;
                     var files = Directory.GetFiles(searchDir, include, SearchOption.AllDirectories);
 
                     foreach (var f in files)
                     {
+                        if (ct.IsCancellationRequested) break;
                         if (IsIgnoredPath(f)) continue;
                         try
                         {
                             var lines = await File.ReadAllLinesAsync(f, ct);
+                            int fileMatches = 0;
                             for (int i = 0; i < lines.Length; i++)
                             {
-                                if (lines[i].Contains(query, StringComparison.OrdinalIgnoreCase))
+                                bool isMatch = regex != null
+                                    ? regex.IsMatch(lines[i])
+                                    : lines[i].Contains(query, StringComparison.OrdinalIgnoreCase);
+
+                                if (!isMatch) continue;
+
+                                var displayPath = Path.GetRelativePath(workspace, f);
+                                var text = lines[i].Trim();
+                                if (text.Length > 300) text = text.Substring(0, 300) + "…";
+                                results.Add($"{displayPath}:{i + 1}: {text}");
+
+                                if (results.Count >= maxResults)
                                 {
-                                    var displayPath = Path.GetRelativePath(workspace, f);
-                                    results.Add($"{displayPath}:{i + 1}: {lines[i].Trim()}");
-                                    if (results.Count >= 50) break;
+                                    truncated = true;
+                                    break;
+                                }
+
+                                if (++fileMatches >= perFileCap)
+                                {
+                                    results.Add($"{displayPath}: … (more matches in this file suppressed, {lines.Length - i - 1} lines not scanned)");
+                                    break;
                                 }
                             }
                         }
                         catch { }
-                        if (results.Count >= 50) break;
+
+                        if (results.Count >= maxResults)
+                        {
+                            truncated = true;
+                            break;
+                        }
                     }
 
                     if (results.Count == 0) return (true, $"No matches found for '{query}'.");
-                    return (true, string.Join("\n", results));
+
+                    var mode = regex != null ? "regex" : "literal (query was not valid regex)";
+                    var header = $"[{results.Count} match(es) for '{query}' — {mode}]";
+                    var footer = truncated
+                        ? $"\n[... results truncated at {maxResults}. Narrow with 'include'/'path', or raise max_results ...]"
+                        : "";
+                    return (true, header + "\n" + string.Join("\n", results) + footer);
                 }
 
                 case "file_search":
@@ -1388,6 +1719,101 @@ public sealed class NativeAgentEngine : IDisposable
         }
     }
 
+    /// <summary>
+    /// Resolves a model-supplied path and refuses anything that escapes the workspace.
+    /// Reparse points (symlinks / junctions) are resolved so a link planted inside the
+    /// workspace cannot be used as a tunnel to write elsewhere on disk.
+    /// </summary>
+    private static bool TryResolveSafePath(
+        string workspace, string? filePath, bool allowOutside,
+        out string fullPath, out string error)
+    {
+        fullPath = string.Empty;
+        error = string.Empty;
+
+        if (string.IsNullOrWhiteSpace(filePath))
+        {
+            error = "Error: file_path argument required.";
+            return false;
+        }
+
+        try
+        {
+            var root = Path.GetFullPath(workspace);
+            var candidate = Path.IsPathRooted(filePath)
+                ? Path.GetFullPath(filePath)
+                : Path.GetFullPath(Path.Combine(root, filePath));
+
+            // Trailing separator prevents "C:\Proj" matching "C:\ProjEvil".
+            var rootWithSep = root.EndsWith(Path.DirectorySeparatorChar.ToString())
+                ? root
+                : root + Path.DirectorySeparatorChar;
+
+            var resolved = candidate;
+            try
+            {
+                var info = new FileInfo(candidate);
+                if (info.Exists)
+                {
+                    resolved = info.LinkTarget is { Length: > 0 }
+                        ? Path.GetFullPath(Path.Combine(Path.GetDirectoryName(candidate)!, info.LinkTarget))
+                        : candidate;
+                }
+                else
+                {
+                    var dir = Path.GetDirectoryName(candidate);
+                    if (!string.IsNullOrEmpty(dir) && Directory.Exists(dir))
+                    {
+                        var di = new DirectoryInfo(dir);
+                        if (di.LinkTarget is { Length: > 0 })
+                        {
+                            resolved = Path.GetFullPath(
+                                Path.Combine(di.FullName, di.LinkTarget, Path.GetFileName(candidate)));
+                        }
+                    }
+                }
+            }
+            catch
+            {
+                resolved = candidate;
+            }
+
+            var inside = resolved.Equals(root, StringComparison.OrdinalIgnoreCase)
+                         || resolved.StartsWith(rootWithSep, StringComparison.OrdinalIgnoreCase);
+
+            if (!inside && !allowOutside)
+            {
+                error = $"Error: path '{filePath}' resolves outside the workspace '{root}'. Writes are sandboxed to the workspace. Set AllowWritesOutsideWorkspace to true in studio-settings.json if you really need to edit elsewhere.";
+                return false;
+            }
+
+            fullPath = resolved;
+            return true;
+        }
+        catch (Exception ex)
+        {
+            error = $"Error: could not resolve path '{filePath}' ({ex.Message}).";
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// Non-overlapping occurrence count. Used to detect ambiguous `edit_file` targets before
+    /// writing, instead of letting String.Replace silently rewrite every hit.
+    /// </summary>
+    private static int CountOccurrences(string haystack, string needle)
+    {
+        if (string.IsNullOrEmpty(needle)) return 0;
+        int count = 0;
+        int index = 0;
+        while ((index = haystack.IndexOf(needle, index, StringComparison.Ordinal)) >= 0)
+        {
+            count++;
+            index += needle.Length;
+        }
+        return count;
+    }
+
     private static string SliceDiagnosticOutput(string text, int headLines = 15, int tailLines = 35)
     {
         var lines = text.Split('\n');
@@ -1406,7 +1832,7 @@ public sealed class NativeAgentEngine : IDisposable
     private static bool IsIgnoredPath(string path)
     {
         var parts = path.Split(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
-        return parts.Any(p => p is ".git" or "node_modules" or "bin" or "obj" or ".vs" or ".qwen" or "__pycache__");
+        return parts.Any(p => p is ".git" or "node_modules" or "bin" or "obj" or ".vs" or ".qwen" or ".qwenstudio" or "__pycache__");
     }
 
     private void PostThinkingChunk(string chunk)

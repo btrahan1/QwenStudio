@@ -1,4 +1,4 @@
-<!DOCTYPE html>
+﻿<!DOCTYPE html>
 <html lang="en">
 <head>
   <meta charset="UTF-8" />
@@ -39,6 +39,11 @@
       display: flex;
       flex-direction: column;
       user-select: none;
+    }
+
+    /* Author rules like `display:flex` beat the UA's [hidden] rule — enforce hiding globally. */
+    [hidden] {
+      display: none !important;
     }
 
     /* ---------- Top Bar ---------- */
@@ -628,6 +633,132 @@
       align-items: center;
     }
 
+    /* ---------- Image Attachments (paste / drag-drop screenshots) ---------- */
+    .chat-input-box.dragover {
+      outline: 2px dashed var(--accent);
+      outline-offset: -4px;
+      background: rgba(99, 102, 241, 0.07);
+    }
+
+    .attach-tray {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      padding: 8px;
+      background: var(--bg-elevated);
+      border: 1px dashed rgba(99, 102, 241, 0.5);
+      border-radius: 8px;
+    }
+
+    .attach-thumb {
+      position: relative;
+      width: 86px;
+      height: 70px;
+      border-radius: 6px;
+      overflow: hidden;
+      border: 1px solid var(--border);
+      background: var(--bg-root);
+      flex: 0 0 auto;
+    }
+
+    .attach-thumb img {
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+      display: block;
+      cursor: zoom-in;
+    }
+
+    .attach-thumb .attach-meta {
+      position: absolute;
+      left: 0;
+      right: 0;
+      bottom: 0;
+      padding: 1px 4px;
+      font-size: 9.5px;
+      font-family: var(--font-mono);
+      color: var(--text);
+      background: rgba(0, 0, 0, 0.68);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      pointer-events: none;
+    }
+
+    .attach-remove {
+      position: absolute;
+      top: 2px;
+      right: 2px;
+      width: 18px;
+      height: 18px;
+      line-height: 16px;
+      text-align: center;
+      padding: 0;
+      min-width: 0;
+      border-radius: 50%;
+      background: rgba(0, 0, 0, 0.72);
+      border: 1px solid var(--border);
+      color: var(--text);
+      font-size: 12px;
+      cursor: pointer;
+    }
+
+    .attach-remove:hover {
+      background: var(--red);
+      color: #fff;
+    }
+
+    .attach-processing {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font-size: 10.5px;
+      color: var(--text-muted);
+      font-family: var(--font-mono);
+    }
+
+    .attach-hint {
+      font-size: 10.5px;
+      color: var(--text-muted);
+      font-family: var(--font-mono);
+      white-space: nowrap;
+    }
+
+    .chat-images {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      margin-top: 8px;
+    }
+
+    .chat-image {
+      max-width: 100%;
+      max-height: 240px;
+      border-radius: 6px;
+      border: 1px solid var(--border);
+      cursor: zoom-in;
+      display: block;
+    }
+
+    .lightbox {
+      position: fixed;
+      inset: 0;
+      background: rgba(0, 0, 0, 0.86);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      z-index: 1200;
+      cursor: zoom-out;
+      padding: 24px;
+    }
+
+    .lightbox img {
+      max-width: 100%;
+      max-height: 100%;
+      border-radius: 8px;
+      box-shadow: 0 20px 60px rgba(0, 0, 0, 0.7);
+    }
+
     /* ---------- Provider / API Settings Modal ---------- */
     .modal-backdrop {
       position: fixed;
@@ -713,7 +844,7 @@
 
       <div class="workspace-bar">
         <span>📁</span>
-        <span class="workspace-path" id="workspacePathLabel">C:\Users\Bart\Projects\webcontacts</span>
+        <span class="workspace-path" id="workspacePathLabel">No workspace selected</span>
         <button class="btn btn-primary" onclick="openNewProjectModal()" title="Create a new project folder and switch to it immediately" style="background:var(--primary); color:#fff; font-weight:600; display:inline-flex; align-items:center; gap:5px; border-color:var(--primary);">
           <span>✨</span> New Project
         </button>
@@ -845,12 +976,20 @@
         </div>
       </div>
 
-      <div class="chat-input-box">
-        <textarea id="promptInput" placeholder="Ask Qwen to build features, fix bugs, or explain code… (Ctrl+Enter to send)"></textarea>
+      <div class="chat-input-box" id="chatInputBox">
+        <div class="attach-tray" id="attachTray" hidden></div>
+        <textarea id="promptInput" placeholder="Ask Qwen to build features, fix bugs, or explain code… (Ctrl+Enter to send · 📎 paste a screenshot)"></textarea>
         <div class="chat-actions">
-          <span style="font-size:11px; color:var(--text-muted);" id="agentStateLabel">Idle</span>
-          <button class="btn btn-primary" id="sendBtn" onclick="sendPrompt()">Send Prompt ⏎</button>
+          <div style="display:flex; gap:6px; align-items:center; min-width:0;">
+            <button class="btn" id="attachImgBtn" onclick="triggerImagePick()" title="Attach screenshot(s) from clipboard or disk (Ctrl+V also works)">📎</button>
+            <span style="font-size:11px; color:var(--text-muted);" id="agentStateLabel">Idle</span>
+          </div>
+          <div style="display:flex; gap:8px; align-items:center;">
+            <span class="attach-hint" id="attachHint" hidden></span>
+            <button class="btn btn-primary" id="sendBtn" onclick="sendPrompt()">Send Prompt ⏎</button>
+          </div>
         </div>
+        <input type="file" id="imageFileInput" accept="image/png,image/jpeg,image/jpg,image/gif,image/webp,image/bmp" multiple hidden />
       </div>
     </div>
 
@@ -968,12 +1107,12 @@
         <div>
           <label style="display:block; font-size:12px; font-weight:600; margin-bottom:6px; color:var(--text);">Parent Directory</label>
           <div style="display:flex; gap:8px;">
-            <input type="text" id="newProjectParentInput" class="form-input" value="C:\Projects" style="flex:1; box-sizing:border-box; padding:9px 12px; border-radius:6px; border:1px solid var(--border); background:var(--bg); color:var(--text); font-size:13px;" />
+            <input type="text" id="newProjectParentInput" class="form-input" placeholder="Leave blank to use your default Projects folder" style="flex:1; box-sizing:border-box; padding:9px 12px; border-radius:6px; border:1px solid var(--border); background:var(--bg); color:var(--text); font-size:13px;" />
             <button class="btn" onclick="sendHost({action:'pickNewProjectParent'})" title="Browse Parent Folder">Browse…</button>
           </div>
         </div>
         <div id="newProjectPreview" style="font-size:11px; color:var(--primary); font-family:monospace; background:rgba(68,147,248,0.08); border:1px solid rgba(68,147,248,0.2); padding:8px 12px; border-radius:6px;">
-          Will create & open: C:\Projects\...
+          Will create &amp; open: …
         </div>
       </div>
       <div class="modal-footer" style="padding:14px 20px; display:flex; justify-content:flex-end; gap:10px;">
@@ -983,8 +1122,10 @@
     </div>
   </div>
 
-  <!-- Load Monaco Editor from CDN with automatic fallback if offline -->
-  <script src="https://cdnjs.cloudflare.com/ajax/libs/monaco-editor/0.52.0/min/vs/loader.min.js"></script>
+  <!-- Monaco Editor is vendored into wwwroot/monaco so the app is fully offline-capable.
+       Previously this hit cdnjs.cloudflare.com, which silently degraded the editor to a
+       plain <textarea> whenever the machine had no network. -->
+  <script src="monaco/vs/loader.js"></script>
   <script>
     let studioSettings = null;
     let currentWorkspace = "";
@@ -1006,29 +1147,54 @@
     let liveStreamDeltaEl = null;
     let liveStreamDeltaKind = "";
 
-    // Initialize Monaco Editor
+    // Initialize Monaco Editor from the locally vendored bundle (no network required)
     if (typeof require !== "undefined") {
-      require.config({ paths: { vs: 'https://cdnjs.cloudflare.com/ajax/libs/monaco-editor/0.52.0/min/vs' } });
-      require(['vs/editor/editor.main'], function () {
-        monacoEditor = monaco.editor.create(document.getElementById('monacoHost'), {
-          value: "// Select a file from the left Explorer or watch files open automatically as Qwen writes code.\n",
-          language: 'javascript',
-          theme: 'vs-dark',
-          automaticLayout: true,
-          fontSize: 13,
-          fontFamily: "'Cascadia Code', Consolas, monospace",
-          minimap: { enabled: true },
-          scrollBeyondLastLine: false
-        });
-        monacoReady = true;
+      let monacoBooted = false;
 
-        monacoEditor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyS, function () {
-          saveCurrentFile();
-        });
+      require.config({ paths: { vs: 'monaco/vs' } });
+
+      // A module load failure (partial copy, blocked file) previously left a blank centre pane.
+      requirejs.onError = function (err) {
+        if (!monacoBooted) enableFallbackEditor(err && err.message ? err.message : err);
+      };
+
+      require(['vs/editor/editor.main'], function () {
+        try {
+          monacoEditor = monaco.editor.create(document.getElementById('monacoHost'), {
+            value: "// Select a file from the left Explorer or watch files open automatically as Qwen writes code.\n",
+            language: 'javascript',
+            theme: 'vs-dark',
+            automaticLayout: true,
+            fontSize: 13,
+            fontFamily: "'Cascadia Code', Consolas, monospace",
+            minimap: { enabled: true },
+            scrollBeyondLastLine: false
+          });
+          monacoReady = true;
+          monacoBooted = true;
+
+          monacoEditor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyS, function () {
+            saveCurrentFile();
+          });
+        } catch (e) {
+          enableFallbackEditor(e && e.message ? e.message : e);
+        }
       });
+
+      // Belt and braces: if the bundle never initialises, don't hang on an empty editor host.
+      setTimeout(function () {
+        if (!monacoBooted) enableFallbackEditor('Monaco did not initialise within 8s');
+      }, 8000);
     } else {
+      enableFallbackEditor('Monaco loader unavailable');
+    }
+
+    function enableFallbackEditor(reason) {
+      const fb = document.getElementById('fallbackEditor');
+      if (fb.style.display === 'block') return;
       document.getElementById('monacoHost').style.display = 'none';
-      document.getElementById('fallbackEditor').style.display = 'block';
+      fb.style.display = 'block';
+      console.warn('QwenStudio: falling back to plain textarea editor —', reason);
     }
 
     function sendHost(payload) {
@@ -1127,12 +1293,18 @@
           currentSessionId = null;
           document.getElementById('sessionBadge').textContent = '(new session)';
           document.getElementById('chatStream').innerHTML = '';
+          clearPendingImages();
+          break;
+
+        case 'imageAttachmentWarning':
+          addSystemNotice(`⚠️ <strong>Image attachment:</strong> ${escapeHtml(msg.message || '')}`);
+          appendConsole('conBodyStderr', `[IMAGE] ${msg.message}`, 'err');
           break;
 
         case 'agentStarted':
           setAgentBusy(true, `Running (${msg.model})…`);
           createStreamingAssistantCard(msg.model);
-          appendConsole('conBodyTools', `▶ Prompt sent to ${msg.provider} (${msg.model})`, 'sys');
+          appendConsole('conBodyTools', `▶ Prompt sent to ${msg.provider} (${msg.model})${msg.imageCount ? ` + ${msg.imageCount} image(s)` : ''}`, 'sys');
           break;
 
         case 'qwenStream':
@@ -1192,7 +1364,14 @@
           appendConsole('conBodyTools', `🧹 Context memory cleared (${msg.cachedTokens || 0} tokens). Starting fresh turn from PROJECT_SUMMARY.md`, 'sys');
           break;
 
+        case 'compactionComplete':
+          setAgentBusy(false, 'Idle');
+          addSystemNotice(`✅ <strong>Context Compacted</strong><br/>Wrote <code>PROJECT_SUMMARY.md</code> (${(msg.summaryChars || 0).toLocaleString()} chars) and reset the working context. The next prompt continues from the summary.`);
+          appendConsole('conBodyTools', `✅ Compaction complete (${msg.engine || 'native'}): PROJECT_SUMMARY.md = ${msg.summaryChars || 0} chars. Working context reset.`, 'sys');
+          break;
+
         case 'compactionAborted':
+          setAgentBusy(false, 'Idle');
           addSystemNotice(`⚠️ <strong>Compaction Aborted</strong>: ${escapeHtml(msg.message)}`);
           appendConsole('conBodyTools', `⚠️ Compaction aborted: ${msg.message}`, 'err');
           break;
@@ -1509,29 +1688,313 @@
       stream.scrollTop = stream.scrollHeight;
     }
 
+    /* ---------- Image Attachments (paste / drag-drop / file picker) ----------
+       The C# host persists every attachment into <workspace>/.qwenstudio/screenshots/ and
+       feeds it to BOTH engines: multimodal image_url parts for the native engine, and
+       @relative/path at-mentions for the Qwen CLI. Limits mirror ImageAttachmentStore.cs. */
+    const MAX_IMAGES_PER_PROMPT = 6;
+    const MAX_IMAGE_BYTES = 8 * 1024 * 1024;   // hard ceiling enforced by the host
+    const TARGET_IMAGE_BYTES = 1.2 * 1024 * 1024; // keep WebView2 messages + vision tokens lean
+    const MAX_IMAGE_EDGE = 1568;                // sweet spot for most vision encoders
+    const ALLOWED_IMAGE_MIME = ['image/png', 'image/jpeg', 'image/jpg', 'image/gif', 'image/webp', 'image/bmp'];
+    let pendingImages = [];
+    let imageSeq = 0;
+
     function sendPrompt() {
       const input = document.getElementById('promptInput');
       const text = input.value.trim();
-      if (!text) return;
+      if (!text && pendingImages.length === 0) return;
 
+      // Attachments are downscaled asynchronously — never ship an empty data URL.
+      if (pendingImages.some(i => i.processing)) {
+        const hint = document.getElementById('attachHint');
+        if (hint) { hint.hidden = false; hint.textContent = 'optimizing image…'; }
+        return;
+      }
+
+      const images = pendingImages.slice();
       const stream = document.getElementById('chatStream');
       const userCard = document.createElement('div');
       userCard.className = 'msg user';
-      userCard.innerHTML = `
-        <div class="msg-role"><span>👤 You</span></div>
-        <div class="assistant-text">${escapeHtml(text)}</div>
-      `;
+
+      let html = `<div class="msg-role"><span>👤 You${images.length ? ` <span style="color:var(--accent); font-weight:600;">+ ${images.length} image${images.length > 1 ? 's' : ''}</span>` : ''}</span></div>`;
+      html += `<div class="assistant-text">${text ? escapeHtml(text) : `<em style="color:var(--text-muted);">(screenshot${images.length > 1 ? 's only' : ''} — no text prompt)</em>`}</div>`;
+      if (images.length) {
+        html += `<div class="chat-images">` + images.map(img =>
+          `<img class="chat-image" src="${img.dataUrl}" alt="${escapeHtml(img.name)}" onclick="openLightbox(this.src)" />`
+        ).join('') + `</div>`;
+      }
+
+      userCard.innerHTML = html;
       stream.appendChild(userCard);
       stream.scrollTop = stream.scrollHeight;
 
       input.value = '';
+      pendingImages = [];
+      renderAttachmentTray();
       activeAssistantCard = null;
       activeThinkingEl = null;
       activeTextEl = null;
       activeToolInputBuffer = '';
       liveStreamDeltaEl = null;
-      sendHost({ action: 'sendPrompt', prompt: text });
+      sendHost({ action: 'sendPrompt', prompt: text, images });
     }
+
+    function renderAttachmentTray() {
+      const tray = document.getElementById('attachTray');
+      const hint = document.getElementById('attachHint');
+      if (!tray) return;
+
+      tray.innerHTML = pendingImages.map(img => {
+        if (img.processing) {
+          return `<div class="attach-thumb attach-processing">optimizing…</div>`;
+        }
+        return `
+          <div class="attach-thumb">
+            <img src="${img.dataUrl}" alt="${escapeHtml(img.name)}" title="${escapeHtml(img.name)}" onclick="openLightbox(this.src)" />
+            <button class="attach-remove" title="Remove attachment" onclick="removePendingImage(${img.id})">✕</button>
+            <div class="attach-meta">${img.kb}</div>
+          </div>`;
+      }).join('');
+
+      tray.hidden = pendingImages.length === 0;
+      if (hint) {
+        const real = pendingImages.filter(i => !i.processing).length;
+        hint.textContent = real ? `${real}/${MAX_IMAGES_PER_PROMPT} 📎` : '';
+        hint.hidden = real === 0;
+      }
+    }
+
+    function removePendingImage(id) {
+      pendingImages = pendingImages.filter(i => i.id !== id);
+      renderAttachmentTray();
+    }
+
+    function clearPendingImages() {
+      pendingImages = [];
+      renderAttachmentTray();
+    }
+
+    function formatBytes(n) {
+      if (!n) return '0 B';
+      if (n < 1024) return n + ' B';
+      if (n < 1024 * 1024) return Math.round(n / 1024) + ' KB';
+      return (n / (1024 * 1024)).toFixed(1) + ' MB';
+    }
+
+    function addImageFile(file, sourceLabel) {
+      if (!file) return;
+
+      if (pendingImages.length >= MAX_IMAGES_PER_PROMPT) {
+        addSystemNotice(`⚠️ <strong>Attachment limit:</strong> only ${MAX_IMAGES_PER_PROMPT} images per prompt. Remove one first (or send this batch).`);
+        return;
+      }
+
+      const declaredMime = (file.type || '').toLowerCase();
+      // Clipboard screenshots sometimes arrive with an empty MIME type — accept by extension.
+      const looksLikeImage = declaredMime.startsWith('image/') || /\.(png|jpe?g|gif|webp|bmp)$/i.test(file.name || '');
+      if (!looksLikeImage) {
+        addSystemNotice(`⚠️ <strong>Skipped "${escapeHtml(file.name || 'clipboard image')}":</strong> not a supported image (png, jpeg, gif, webp, bmp).`);
+        return;
+      }
+      if (declaredMime && !ALLOWED_IMAGE_MIME.includes(declaredMime)) {
+        addSystemNotice(`⚠️ <strong>Skipped "${escapeHtml(file.name || 'clipboard image')}":</strong> unsupported type '${escapeHtml(declaredMime)}'.`);
+        return;
+      }
+      if (file.size > MAX_IMAGE_BYTES) {
+        addSystemNotice(`⚠️ <strong>Skipped "${escapeHtml(file.name || 'clipboard image')}":</strong> ${formatBytes(file.size)} exceeds the ${MAX_IMAGE_BYTES / (1024 * 1024)} MB limit.`);
+        return;
+      }
+
+      const entry = {
+        id: ++imageSeq,
+        name: file.name || `clipboard-${new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19)}.png`,
+        mimeType: declaredMime || 'image/png',
+        size: file.size,
+        kb: formatBytes(file.size),
+        dataUrl: '',
+        processing: true
+      };
+      pendingImages.push(entry);
+      renderAttachmentTray();
+      appendConsole('conBodyTools', `📎 Attached image (${sourceLabel || 'paste'}): ${entry.name} — ${entry.kb}`, 'sys');
+
+      optimizeImage(entry, file)
+        .then(() => {
+          appendConsole('conBodyTools', `   ↳ optimized to ${entry.kb} (${entry.width}×${entry.height})`, 'sys');
+        })
+        .catch(() => {
+          // Canvas path failed (tainted/odd format) — fall back to the raw bytes.
+          return readAsDataUrl(file).then(url => {
+            entry.dataUrl = url;
+            entry.size = Math.round((url.length - url.indexOf(',') - 1) * 0.75);
+            entry.kb = formatBytes(entry.size);
+          });
+        })
+        .finally(() => {
+          entry.processing = false;
+          renderAttachmentTray();
+        });
+    }
+
+    function readAsDataUrl(file) {
+      return new Promise((resolve, reject) => {
+        const fr = new FileReader();
+        fr.onload = () => resolve(String(fr.result));
+        fr.onerror = () => reject(fr.error || new Error('read failed'));
+        fr.readAsDataURL(file);
+      });
+    }
+
+    function loadImageElement(blob) {
+      return new Promise((resolve, reject) => {
+        const url = URL.createObjectURL(blob);
+        const img = new Image();
+        img.onload = () => {
+          URL.revokeObjectURL(url);
+          resolve(img);
+        };
+        img.onerror = () => {
+          URL.revokeObjectURL(url);
+          reject(new Error('decode failed'));
+        };
+        img.src = url;
+      });
+    }
+
+    // Screenshots from high-DPI displays are frequently 4-8 MB PNGs. Downscale to a vision-friendly
+    // edge and re-encode so the WebView2 message stays small and vision tokens aren't burned.
+    async function optimizeImage(entry, file) {
+      const img = await loadImageElement(file);
+      const scale = Math.min(1, MAX_IMAGE_EDGE / Math.max(img.naturalWidth || img.width, img.naturalHeight || img.height));
+      const w = Math.max(1, Math.round((img.naturalWidth || img.width) * scale));
+      const h = Math.max(1, Math.round((img.naturalHeight || img.height) * scale));
+
+      const canvas = document.createElement('canvas');
+      canvas.width = w;
+      canvas.height = h;
+      const ctx = canvas.getContext('2d');
+      ctx.imageSmoothingQuality = 'high';
+      ctx.drawImage(img, 0, 0, w, h);
+      entry.width = w;
+      entry.height = h;
+
+      let out = canvas.toDataURL('image/png');
+      if (out.length * 0.75 > TARGET_IMAGE_BYTES) {
+        const jpeg = canvas.toDataURL('image/jpeg', 0.85);
+        if (jpeg.length < out.length) out = jpeg;
+      }
+
+      entry.dataUrl = out;
+      entry.size = Math.round(out.length * 0.75);
+      entry.kb = formatBytes(entry.size);
+      if (entry.size > MAX_IMAGE_BYTES) {
+        throw new Error('optimized image still too large');
+      }
+    }
+
+    function collectImageFiles(clipboardOrDataTransfer) {
+      const out = [];
+      try {
+        const items = clipboardOrDataTransfer.items;
+        if (items && items.length) {
+          for (const item of items) {
+            if (item.kind === 'file' && item.type && item.type.startsWith('image/')) {
+              const f = item.getAsFile();
+              if (f) out.push(f);
+            }
+          }
+        }
+        if (out.length === 0 && clipboardOrDataTransfer.files && clipboardOrDataTransfer.files.length) {
+          for (const f of clipboardOrDataTransfer.files) {
+            if (f.type && f.type.startsWith('image/')) out.push(f);
+          }
+        }
+      } catch { }
+      return out;
+    }
+
+    // Global paste: works whether focus is in the prompt box, the chat stream, or nowhere at all.
+    document.addEventListener('paste', e => {
+      const modalOpen = document.querySelector('.modal-backdrop.open');
+      if (modalOpen) return;
+
+      const images = collectImageFiles(e.clipboardData || window.clipboardData);
+      if (images.length === 0) return;
+
+      e.preventDefault();
+      images.forEach(f => addImageFile(f, 'paste'));
+      const ta = document.getElementById('promptInput');
+      if (ta) ta.focus();
+    });
+
+    // Drag & drop a screenshot straight onto the composer.
+    (function wireDragAndDrop() {
+      const box = document.getElementById('chatInputBox');
+      if (!box) return;
+      let depth = 0;
+
+      const hasFiles = e => {
+        const types = e.dataTransfer && e.dataTransfer.types;
+        return !!types && Array.prototype.indexOf.call(types, 'Files') !== -1;
+      };
+
+      box.addEventListener('dragenter', e => {
+        if (!hasFiles(e)) return;
+        e.preventDefault();
+        depth++;
+        box.classList.add('dragover');
+      });
+      box.addEventListener('dragover', e => {
+        if (!hasFiles(e)) return;
+        e.preventDefault();
+        e.dataTransfer.dropEffect = 'copy';
+      });
+      box.addEventListener('dragleave', () => {
+        depth = Math.max(0, depth - 1);
+        if (depth === 0) box.classList.remove('dragover');
+      });
+      box.addEventListener('drop', e => {
+        if (!hasFiles(e)) return;
+        e.preventDefault();
+        depth = 0;
+        box.classList.remove('dragover');
+        const files = collectImageFiles(e.dataTransfer);
+        if (files.length === 0) {
+          addSystemNotice('⚠️ <strong>Dropped file is not an image.</strong> Supported: png, jpeg, gif, webp, bmp.');
+          return;
+        }
+        files.forEach(f => addImageFile(f, 'drop'));
+      });
+    })();
+
+    function triggerImagePick() {
+      const inp = document.getElementById('imageFileInput');
+      if (!inp) return;
+      inp.value = '';
+      inp.click();
+    }
+
+    document.getElementById('imageFileInput')?.addEventListener('change', e => {
+      Array.from(e.target.files || []).forEach(f => addImageFile(f, 'file picker'));
+      e.target.value = '';
+    });
+
+    function openLightbox(src) {
+      if (!src) return;
+      const box = document.createElement('div');
+      box.className = 'lightbox';
+      box.innerHTML = `<img src="${src}" alt="attached screenshot" />`;
+      box.onclick = () => box.remove();
+      document.body.appendChild(box);
+    }
+
+    document.addEventListener('keydown', e => {
+      if (e.key === 'Escape') {
+        const lb = document.querySelector('.lightbox');
+        if (lb) lb.remove();
+      }
+    });
 
     document.getElementById('promptInput').addEventListener('keydown', e => {
       if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
@@ -1711,7 +2174,8 @@
         const card = document.createElement('div');
         if (m.role === 'user') {
           card.className = 'msg user';
-          card.innerHTML = `<div class="msg-role"><span>👤 You</span></div><div class="assistant-text">${escapeHtml(m.text)}</div>`;
+          const imgs = (m.images || []).map(u => `<img class="chat-image" src="${u}" alt="attached screenshot" onclick="openLightbox(this.src)" />`).join('');
+          card.innerHTML = `<div class="msg-role"><span>👤 You${m.images && m.images.length ? ` <span style="color:var(--accent);">+ ${m.images.length} image${m.images.length > 1 ? 's' : ''}</span>` : ''}</span></div><div class="assistant-text">${escapeHtml(m.text) || '<em style="color:var(--text-muted);">(screenshot only)</em>'}</div>${imgs ? `<div class="chat-images">${imgs}</div>` : ''}`;
         } else {
           card.className = 'msg assistant';
           let html = `<div class="msg-role"><span>🤖 Assistant</span></div>`;
@@ -1951,7 +2415,7 @@
 
     function updateNewProjectPreview() {
       const name = document.getElementById('newProjectNameInput').value.trim();
-      let parent = document.getElementById('newProjectParentInput').value.trim() || 'C:\\Projects';
+      let parent = document.getElementById('newProjectParentInput').value.trim() || currentWorkspace || '(default Projects folder)';
       parent = parent.replace(/[\\/]+$/, '');
       const full = name ? `${parent}\\${name}` : `${parent}\\...`;
       document.getElementById('newProjectPreview').textContent = 'Will create & open: ' + full;
@@ -1959,7 +2423,8 @@
 
     function submitNewProject() {
       const name = document.getElementById('newProjectNameInput').value.trim();
-      let parent = document.getElementById('newProjectParentInput').value.trim() || 'C:\\Projects';
+      // Empty parent is resolved host-side by MainForm.DefaultWorkspaceRoot — do not hardcode it here.
+      let parent = document.getElementById('newProjectParentInput').value.trim();
       if (!name) {
         alert('Please enter a project name.');
         document.getElementById('newProjectNameInput').focus();

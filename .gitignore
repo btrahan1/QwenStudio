@@ -29,3 +29,7 @@ crash.log
 .qwen/
 WORKSPACE_SKELETON.md
 
+
+## Screenshot / multimodal attach artifacts
+.qwenstudio/
+

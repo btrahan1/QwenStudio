@@ -1,4 +1,4 @@
-using System.Text;
+﻿using System.Text;
 using System.Text.RegularExpressions;
 
 namespace QwenStudio;
@@ -15,7 +15,7 @@ public sealed class AstService
 {
     private static readonly HashSet<string> IgnoredDirs = new(StringComparer.OrdinalIgnoreCase)
     {
-        "bin", "obj", "node_modules", ".git", ".vs", ".smoketest", "dist", "build", ".qwen"
+        "bin", "obj", "node_modules", ".git", ".vs", ".smoketest", "dist", "build", ".qwen", ".qwenstudio"
     };
 
     private readonly System.Collections.Concurrent.ConcurrentDictionary<string, (DateTime LastModifiedUtc, string Skeleton)> _fileAstCache = new(StringComparer.OrdinalIgnoreCase);
