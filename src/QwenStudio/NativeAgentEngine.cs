@@ -20,6 +20,27 @@ public sealed class NativeAgentEngine : IDisposable
     public bool IsRunning => _isRunning;
     public string? CurrentSessionId => _currentSessionId;
 
+    // ---- Authoritative token accounting (from the provider's `usage` block) ----
+    // These replace the chars/4 heuristic wherever a provider reports usage. When a provider
+    // does not report it, HasRealTokenUsage stays false and callers fall back to estimating.
+    public int LastPromptTokens { get; private set; }
+    public int LastCompletionTokens { get; private set; }
+    public int LastTotalTokens { get; private set; }
+    public int LastCachedTokens { get; private set; }
+    public bool HasRealTokenUsage { get; private set; }
+
+    /// <summary>
+    /// Fires after every LLM turn that reported a usage block. MainForm uses this to drive
+    /// auto-compaction for cloud providers, which expose no llama-server /slots telemetry.
+    /// </summary>
+    public event Action<int, int, int>? TokenUsageReported;
+
+    /// <summary>
+    /// Providers that 400 on `stream_options`. Retried without it and remembered, so a
+    /// non-conforming endpoint never breaks the whole agent loop.
+    /// </summary>
+    private readonly HashSet<string> _profilesRejectingStreamOptions = new();
+
     /// <summary>
     /// Mirrors StudioSettings.AllowWritesOutsideWorkspace. The engine deliberately holds no
     /// settings object, so MainForm pushes this flag across before each prompt runs.
@@ -412,7 +433,7 @@ public sealed class NativeAgentEngine : IDisposable
             while (turnCount++ < maxTurns && !ct.IsCancellationRequested)
             {
                 // In-memory context pruning before sending to the model
-                PruneMessageHistoryInMemory(settings.InFlightPruningThreshold);
+                PruneMessageHistoryInMemory(ResolvePruningThreshold(settings.InFlightPruningThreshold));
 
                 var (content, thinking, toolCalls, activeProfile) = await DispatchTurnAsync(currentProfile, settings, ct);
                 currentProfile = activeProfile;
@@ -1085,6 +1106,14 @@ public sealed class NativeAgentEngine : IDisposable
                 payload["cache_prompt"] = true;
             }
 
+            // Ask the provider for authoritative token counts on the final SSE chunk.
+            // Not universally supported, so a 400 downgrades this profile permanently.
+            bool sentStreamOptions = !_profilesRejectingStreamOptions.Contains(activeProfile.Id);
+            if (sentStreamOptions)
+            {
+                payload["stream_options"] = new JsonObject { ["include_usage"] = true };
+            }
+
             var request = new HttpRequestMessage(HttpMethod.Post, endpoint);
             request.Content = new StringContent(payload.ToJsonString(), Encoding.UTF8, "application/json");
 
@@ -1120,6 +1149,17 @@ public sealed class NativeAgentEngine : IDisposable
                     continue;
                 }
                 throw;
+            }
+
+            // Some endpoints reject `stream_options` outright with a 400. Drop it and retry the
+            // same provider rather than failing over or losing token accounting everywhere.
+            if (!response.IsSuccessStatusCode && sentStreamOptions && (int)response.StatusCode == 400)
+            {
+                _profilesRejectingStreamOptions.Add(activeProfile.Id);
+                PostThinkingChunk($"\n⚠️ [Usage] {activeProfile.Name} rejected stream_options; retrying without it.\n");
+                response.Dispose();
+                response = null;
+                continue;
             }
 
             if (response.IsSuccessStatusCode)
@@ -1239,6 +1279,28 @@ public sealed class NativeAgentEngine : IDisposable
             try
             {
                 var chunk = JsonNode.Parse(data);
+
+                // llama.cpp / vLLM / OpenAI / Groq emit a final usage-only chunk whose `choices`
+                // array is empty, so this has to be read before the delta null-check below.
+                if (chunk?["usage"] is JsonObject usage)
+                {
+                    LastPromptTokens = ReadJsonInt(usage, "prompt_tokens");
+                    LastCompletionTokens = ReadJsonInt(usage, "completion_tokens");
+                    LastTotalTokens = ReadJsonInt(usage, "total_tokens");
+                    LastCachedTokens = ReadJsonInt(
+                        usage["prompt_tokens_details"] as JsonObject, "cached_tokens");
+                    if (LastTotalTokens == 0) LastTotalTokens = LastPromptTokens + LastCompletionTokens;
+                    HasRealTokenUsage = true;
+
+                    var cacheNote = LastCachedTokens > 0
+                        ? $" · cached {LastCachedTokens:N0} ({(LastPromptTokens > 0 ? 100.0 * LastCachedTokens / LastPromptTokens : 0):F0}% prefix hit)"
+                        : "";
+                    PostThinkingChunk(
+                        $"\n📊 [Usage] prompt {LastPromptTokens:N0} · completion {LastCompletionTokens:N0} · total {LastTotalTokens:N0}{cacheNote}\n");
+
+                    TokenUsageReported?.Invoke(LastPromptTokens, LastCompletionTokens, LastTotalTokens);
+                }
+
                 var delta = chunk?["choices"]?[0]?["delta"];
                 if (delta == null) continue;
 
@@ -1664,6 +1726,45 @@ public sealed class NativeAgentEngine : IDisposable
         }
     }
 
+    /// <summary>
+    /// Tolerant integer reader — some providers serialise token counts as doubles.
+    /// </summary>
+    private static int ReadJsonInt(JsonObject? obj, string key)
+    {
+        var node = obj?[key];
+        if (node == null) return 0;
+        try { return node.GetValue<int>(); }
+        catch
+        {
+            try { return (int)Math.Round(node.GetValue<double>()); }
+            catch { return 0; }
+        }
+    }
+
+    /// <summary>
+    /// Live context window size, pushed in by MainForm from llama-server /slots telemetry.
+    /// Zero for cloud providers, which report no context size — ResolvePruningThreshold then
+    /// falls back to the configured InFlightPruningThreshold.
+    /// </summary>
+    public int ContextWindowTokens { get; set; }
+
+    /// <summary>
+    /// Resolves the context size to prune against. Prefers the live llama-server slot, then
+    /// falls back to the configured InFlightPruningThreshold. The previous Math.Max(..., 75000)
+    /// silently overrode the user's setting, so the UI threshold was decorative.
+    /// </summary>
+    private int ResolvePruningThreshold(int configuredThreshold)
+    {
+        var floor = 8000; // never prune so aggressively that a single turn cannot fit
+        if (ContextWindowTokens > 0)
+        {
+            // Leave headroom for the reply itself.
+            var usable = (int)(ContextWindowTokens * 0.80);
+            return Math.Max(usable, floor);
+        }
+        return Math.Max(configuredThreshold, floor);
+    }
+
     private void PruneMessageHistoryInMemory(int thresholdTokens)
     {
         lock (_messageHistory)
@@ -1671,10 +1772,19 @@ public sealed class NativeAgentEngine : IDisposable
             if (_messageHistory.Count < 4) return;
 
             int rawLength = _messageHistory.Sum(m => m.ToJsonString().Length);
-            int estimatedTokens = rawLength / 4;
-            // Activate pruning only when context exceeds 75,000 tokens (well within the 128k context window)
-            int effectiveThreshold = thresholdTokens > 0 ? Math.Max(thresholdTokens, 75000) : 75000;
+
+            // Prefer the provider's own count from the last completed turn. chars/4 is only a
+            // fallback for the first turn or providers that omit the usage block entirely.
+            int estimatedTokens = HasRealTokenUsage
+                ? LastPromptTokens + LastCompletionTokens
+                : rawLength / 4;
+
+            // thresholdTokens is already resolved by ResolvePruningThreshold. The previous
+            // Math.Max(thresholdTokens, 75000) silently overrode whatever the user configured.
+            int effectiveThreshold = thresholdTokens;
             if (estimatedTokens < effectiveThreshold) return;
+
+            PostThinkingChunk($"\n✂️ [In-Memory Pruning] Context at {estimatedTokens:N0} {(HasRealTokenUsage ? "tokens (reported)" : "tokens (est.)")} >= {effectiveThreshold:N0}. Compacting older tool outputs.\n");
 
             // Find the most recent assistant message with tool calls.
             // The tool outputs belonging to this active/latest turn must remain 100% intact.
@@ -1703,9 +1813,11 @@ public sealed class NativeAgentEngine : IDisposable
                     var toolName = m["name"]?.GetValue<string>() ?? "tool";
 
                     // Prioritize pruning large run_command / compiler logs first.
-                    // Keep read_file contents in memory unless context exceeds 85,000 tokens to avoid triggering re-read loops.
+                    // read_file output is kept verbatim until context is 10k past the threshold,
+                    // to avoid the model re-reading files it already has. Scales with the real
+                    // threshold instead of the old hardcoded 85,000.
                     bool shouldPrune = !string.IsNullOrEmpty(content) && content.Length > 250 && !content.StartsWith("[Pruned:");
-                    if (toolName == "read_file" && estimatedTokens < 85000)
+                    if (toolName == "read_file" && estimatedTokens < effectiveThreshold + 10000)
                     {
                         shouldPrune = false;
                     }
@@ -1832,7 +1944,11 @@ public sealed class NativeAgentEngine : IDisposable
     private static bool IsIgnoredPath(string path)
     {
         var parts = path.Split(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
-        return parts.Any(p => p is ".git" or "node_modules" or "bin" or "obj" or ".vs" or ".qwen" or ".qwenstudio" or "__pycache__");
+        // "monaco" is the vendored editor bundle: 103 minified files that would otherwise
+        // dominate every grep_search and file_search result.
+        return parts.Any(p => p is ".git" or "node_modules" or "bin" or "obj" or ".vs"
+                                  or ".qwen" or ".qwenstudio" or "__pycache__" or "monaco"
+                                  or ".next" or ".nuxt" or ".turbo" or "TestResults");
     }
 
     private void PostThinkingChunk(string chunk)

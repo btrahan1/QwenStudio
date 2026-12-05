@@ -100,6 +100,13 @@ public sealed class MainForm : Form
         };
         _proxy.Start();
         _nativeAgentEngine = new NativeAgentEngine(_astService, PostToUi);
+        _nativeAgentEngine.TokenUsageReported += (prompt, completion, total) =>
+        {
+            // Cloud providers expose no llama-server /slots telemetry, so the engine's own
+            // usage report is the only auto-compaction signal available for them.
+            if (_settings.AgentEngine == "native")
+                _lastKnownNPrompt = prompt;
+        };
 
         _webView = new WebView2
         {
@@ -633,11 +640,22 @@ public sealed class MainForm : Form
         _workspaceWatcher.Renamed += (_, e) => BeginInvoke(SendFileTree);
     }
 
+    /// <summary>
+    /// Directory names excluded from the explorer tree and the workspace watcher.
+    /// "monaco" is the vendored editor bundle (103 files) — listing it would flood the tree
+    /// and crowd out real source, same rationale as node_modules.
+    /// </summary>
+    private static readonly HashSet<string> IgnoredDirectoryNames = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ".git", "node_modules", "bin", "obj", ".vs", ".qwen", ".qwenstudio",
+        "__pycache__", "monaco", ".next", ".nuxt", ".turbo", "TestResults"
+    };
+
     private static bool IsIgnoredPath(string fullPath)
     {
         if (fullPath.EndsWith(".tmp", StringComparison.OrdinalIgnoreCase)) return true;
         var parts = fullPath.Split(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
-        return parts.Any(p => p is ".git" or "node_modules" or "bin" or "obj" or ".vs" or ".qwen" or ".qwenstudio" or "__pycache__");
+        return parts.Any(p => IgnoredDirectoryNames.Contains(p));
     }
 
     private void SendFileTree()
@@ -651,29 +669,39 @@ public sealed class MainForm : Form
 
     private void BuildFileList(string root, string current, List<object> output, int depth)
     {
-        if (depth > 5 || output.Count > 500) return;
+        if (depth > 8 || output.Count > 1500) return;
 
         try
         {
-            foreach (var dir in Directory.GetDirectories(current).OrderBy(Path.GetFileName))
-            {
-                var name = Path.GetFileName(dir);
-                if (name is ".git" or "node_modules" or "bin" or "obj" or ".vs" or ".qwen" or ".qwenstudio" or "__pycache__")
-                    continue;
+            var dirs = Directory.GetDirectories(current)
+                .Where(d => !IgnoredDirectoryNames.Contains(Path.GetFileName(d)))
+                .OrderBy(d => Path.GetFileName(d), StringComparer.OrdinalIgnoreCase)
+                .ToList();
 
+            var files = Directory.GetFiles(current)
+                .Where(f => !f.EndsWith(".tmp", StringComparison.OrdinalIgnoreCase))
+                .OrderBy(f => Path.GetFileName(f), StringComparer.OrdinalIgnoreCase)
+                .ToList();
+
+            // Emit all directories at this level, then all files, then descend.
+            // Recursing inside the directory loop (as before) placed a folder's children
+            // before the parent's own files, which reads wrong in a tree view.
+            foreach (var dir in dirs)
+            {
+                if (output.Count > 1500) return;
                 output.Add(new
                 {
-                    name,
+                    name = Path.GetFileName(dir),
                     path = dir,
                     relativePath = Path.GetRelativePath(root, dir),
                     isDirectory = true,
                     depth
                 });
-                BuildFileList(root, dir, output, depth + 1);
             }
 
-            foreach (var file in Directory.GetFiles(current).OrderBy(Path.GetFileName))
+            foreach (var file in files)
             {
+                if (output.Count > 1500) return;
                 var info = new FileInfo(file);
                 output.Add(new
                 {
@@ -684,6 +712,12 @@ public sealed class MainForm : Form
                     size = info.Length,
                     depth
                 });
+            }
+
+            foreach (var dir in dirs)
+            {
+                if (output.Count > 1500) return;
+                BuildFileList(root, dir, output, depth + 1);
             }
         }
         catch { }
@@ -1415,6 +1449,31 @@ public sealed class MainForm : Form
         _nativeAgentEngine.AllowWritesOutsideWorkspace = _settings.AllowWritesOutsideWorkspace;
 
         await _nativeAgentEngine.RunPromptAsync(_currentWorkspace, prompt, activeProfile, _settings, images);
+
+        // Push the engine's authoritative token counts to the UI once the run has settled.
+        if (_nativeAgentEngine.HasRealTokenUsage)
+        {
+            PostToUi(new
+            {
+                type = "nativeTokenUsage",
+                promptTokens = _nativeAgentEngine.LastPromptTokens,
+                completionTokens = _nativeAgentEngine.LastCompletionTokens,
+                totalTokens = _nativeAgentEngine.LastTotalTokens,
+                cachedTokens = _nativeAgentEngine.LastCachedTokens,
+                contextWindow = _nativeAgentEngine.ContextWindowTokens
+            });
+        }
+
+        // Auto-compaction used to fire only on the CLI engine's agentCompleted event, so
+        // native sessions grew until the model started silently dropping context.
+        if (_settings.AutoCompact
+            && _nativeAgentEngine.HasRealTokenUsage
+            && _nativeAgentEngine.LastPromptTokens >= _settings.AutoCompactThreshold
+            && !_isCompacting)
+        {
+            await StartCompactionAsync("auto");
+        }
+
         SendFileTree();
         SendChatSessions();
     }
@@ -1591,6 +1650,8 @@ public sealed class MainForm : Form
 
             _lastKnownNPrompt = nPrompt;
             _lastKnownNCtx = nCtx;
+            if (_nativeAgentEngine != null)
+                _nativeAgentEngine.ContextWindowTokens = nCtx;
 
             var now = DateTime.UtcNow;
             var elapsed = (now - _lastTelemetryTime).TotalSeconds;
@@ -1607,6 +1668,16 @@ public sealed class MainForm : Form
             _lastDecodedTokens = nDecoded;
             _lastTelemetryTime = now;
 
+            // Cloud providers have no llama-server slot, so for native sessions the engine's own
+            // usage block is the only authoritative token signal available.
+            int reportedPrompt = nPrompt;
+            int reportedTotal = nPrompt + nDecoded;
+            if (_nativeAgentEngine != null && _settings.AgentEngine == "native" && _nativeAgentEngine.HasRealTokenUsage)
+            {
+                reportedPrompt = _nativeAgentEngine.LastPromptTokens;
+                reportedTotal = _nativeAgentEngine.LastTotalTokens;
+            }
+
             PostToUi(new
             {
                 type = "telemetry",
@@ -1614,7 +1685,7 @@ public sealed class MainForm : Form
                 modelStatus = "loaded",
                 activeModel = targetModel,
                 isProcessing,
-                nPrompt,
+                nPrompt = reportedPrompt,
                 nPromptProcessed,
                 nDecoded,
                 nCtx,

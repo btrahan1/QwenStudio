@@ -27,7 +27,7 @@ intelligence** (LSP, completion), not agent capability.
 | 1 | **Diff review + auto-checkpoint** — snapshot workspace to `.qwenstudio/checkpoints/` before each `write_file`/`edit_file`; render Monaco `createDiffEditor` in the center pane with Accept / Revert. ~300 LOC unlocks the entire "trust it unattended" category. | Trust | 🔲 |
 | 2 | **Fix `edit_file` multi-replace** — count matches, error out if >1 unless `replace_all: true`. | Correctness | ✅ |
 | 3 | **Make compaction engine-aware** — route `StartCompactionAsync` through `NativeAgentEngine` when `AgentEngine == "native"`. Currently shells out to the Qwen CLI unconditionally and fails if node is absent. | Bug | ✅ |
-| 4 | **Read `usage` from the SSE stream** (`stream_options: {include_usage: true}`) — replaces the `chars/4` heuristic with truth, makes the pruning threshold honest, makes auto-compact work for cloud providers. | Correctness | 🔲 |
+| 4 | **Read `usage` from the SSE stream** (`stream_options: {include_usage: true}`) — replaces the `chars/4` heuristic with truth, makes the pruning threshold honest, makes auto-compact work for cloud providers. | Correctness | ✅ |
 | 5 | **Vendor Monaco into `wwwroot/`** — a local-first app must not depend on `cdnjs.cloudflare.com`; it silently degrades to a `<textarea>` offline. | Offline | ✅ |
 | 6 | **Make `grep_search` actually regex** (or rename it) + add a per-file line cap. Documented as regex, implemented as `string.Contains`. | Correctness | ✅ |
 | 7 | **Path allow-list** in `write_file` / `edit_file` — reject anything resolving outside the workspace unless explicitly flagged. | Safety | ✅ |
@@ -35,6 +35,7 @@ intelligence** (LSP, completion), not agent capability.
 | 9 | **Kill the silent `catch { }` blocks** (~20 across `MainForm`, `NativeAgentEngine`, `AstService`) — route them into the existing "CLI Diagnostics" console. | Robustness | 🔲 |
 | 10 | **Replace `AstService` regex with Roslyn** (`Microsoft.CodeAnalysis.CSharp`) for `.cs`, tree-sitter for the rest. The current skeletons are wrong and the model navigates by a lying map. | Code Intel | 🔲 |
 | 11 | **De-hardcode** `C:\Users\Bart\...` and `crash.log`. *(Smoke test + GitHub Actions CI still outstanding — see below.)* | Hygiene | 🟡 |
+| 12 | **Workspace explorer as a true tree** — collapsible folders with chevrons and distinct folder / per-language file icons. | Editor | ✅ |
 
 ---
 
@@ -119,6 +120,59 @@ each prompt.
 
 **Still open under #11:** smoke test + GitHub Actions CI.
 
+### #4 — Authoritative token counts
+
+The engine now sends `stream_options: { include_usage: true }` and parses the provider's `usage`
+block from the final SSE chunk (which has an empty `choices` array, so parsing had to be moved
+*above* the `delta == null` guard or the counts would never be read).
+
+Exposed on `NativeAgentEngine`: `LastPromptTokens`, `LastCompletionTokens`, `LastTotalTokens`,
+`LastCachedTokens`, `HasRealTokenUsage`, plus a `TokenUsageReported` event.
+
+What that unlocked:
+
+- **Pruning is honest.** `PruneMessageHistoryInMemory` uses the reported count when available and
+  falls back to `chars/4` only for the first turn or providers that omit usage.
+- **The lying clamp is gone.** `Math.Max(thresholdTokens, 75000)` silently overrode the user's
+  configured `InFlightPruningThreshold` (default 40,000), making the UI setting decorative.
+  Replaced by `ResolvePruningThreshold()`: live llama-server `n_ctx × 0.80` when known, otherwise
+  the configured value, with an 8,000-token floor so a single turn always fits.
+- The `read_file` prune exemption now scales as `threshold + 10,000` instead of a hardcoded 85,000.
+- **Auto-compaction now works for cloud providers.** It previously depended on llama-server
+  `/slots` telemetry, which does not exist for Groq/OpenRouter/Gemini. Native runs now check
+  `LastPromptTokens >= AutoCompactThreshold` after each prompt.
+- The telemetry bar prefers engine counts over slot counts for native sessions.
+- Cached-token reporting gives a direct read on prompt-cache hit rate — the KV-cache design
+  can now actually be measured.
+
+**Resilience:** endpoints that reject `stream_options` with a 400 are remembered in
+`_profilesRejectingStreamOptions` and retried without it, so a non-conforming provider degrades to
+estimated counts rather than breaking the agent loop.
+
+### #12 — Collapsible workspace explorer tree
+
+**Backend (`BuildFileList`)**
+- Directories and files are now emitted per level (all dirs, then all files, then descend). The
+  previous version recursed *inside* the directory loop, so a folder's children appeared before the
+  parent's own files — which reads wrong in a tree.
+- Case-insensitive alphabetical ordering; shared `IgnoredDirectoryNames` set replaces two
+  duplicated inline lists; caps raised from depth 5 / 500 items to depth 8 / 1500.
+- `monaco` added to the ignore list — the vendored bundle's 103 files would otherwise flood the
+  tree and crowd out real source. Same reasoning applied to the agent's own `grep_search` /
+  `file_search` ignore list, which was returning mostly minified-editor noise.
+
+**Frontend**
+- True collapse/expand: `expandedDirs` set keyed on normalised relative path, persisted across
+  re-renders. Top level auto-opens on first load.
+- Rows are hidden when any ancestor folder is collapsed (ancestors derived from `relativePath`).
+- Clicking a folder toggles it; clicking a file opens it.
+- **Auto-reveal:** whatever is open in the editor gets its ancestor folders expanded, so files the
+  agent writes into a collapsed folder are not lost.
+- Expand-all / collapse-all buttons added to the Explorer header.
+- Icons are now inline SVG instead of emoji: distinct closed/open folder glyphs, and per-language
+  file icons (C#/csproj/sln, JS/JSX, TS/TSX, HTML, CSS/SCSS, JSON, Python, Markdown, config/XML/YAML,
+  generic). Emoji rendering varies with font fallback; SVG is deterministic.
+
 ---
 
 ## Scorecard
@@ -127,10 +181,10 @@ each prompt.
 |---|:--:|
 | Originality of thought | **9** |
 | Fit-for-purpose (local LLM) | **8.5** |
-| Agent loop correctness | 6 → **7** *(#2, #3, #6)* |
+| Agent loop correctness | 6 → **8** *(#2, #3, #4, #6)* |
 | Safety & trust | 2 → **5** *(#7 sandbox; still no diff/checkpoints)* |
 | Code intelligence | **2** |
-| Editor UX | 4 → **5** *(#5 offline Monaco)* |
+| Editor UX | 4 → **6** *(#5 offline Monaco, #12 tree explorer)* |
 | Observability | 7 |
 | Robustness / error handling | 4 |
 | Engineering hygiene | 3 → **4** *(#11 paths; no tests/CI yet)* |
