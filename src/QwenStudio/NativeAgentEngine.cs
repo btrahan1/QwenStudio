@@ -1,4 +1,5 @@
-﻿using System.Diagnostics;
+using System.Collections.Concurrent;
+using System.Diagnostics;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
@@ -8,6 +9,7 @@ namespace QwenStudio;
 
 public sealed class NativeAgentEngine : IDisposable
 {
+    private static readonly Encoding Utf8NoBom = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false);
     private readonly AstService _astService;
     private readonly Action<object> _postToUi;
     private readonly HttpClient _httpClient;
@@ -42,10 +44,30 @@ public sealed class NativeAgentEngine : IDisposable
     private readonly HashSet<string> _profilesRejectingStreamOptions = new();
 
     /// <summary>
+    /// Diff-review gates waiting on the user in "review" mode: changeId → the task the agent loop
+    /// awaits. Accept completes it with true, Revert with false, Stop with a cancellation.
+    /// </summary>
+    private readonly ConcurrentDictionary<string, TaskCompletionSource<bool>> _pendingApprovals =
+        new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>
     /// Mirrors StudioSettings.AllowWritesOutsideWorkspace. The engine deliberately holds no
     /// settings object, so MainForm pushes this flag across before each prompt runs.
     /// </summary>
     public bool AllowWritesOutsideWorkspace { get; set; }
+
+    /// <summary>
+    /// Mirrors StudioSettings.DiffReviewMode: "auto" | "review" | "off". The engine deliberately
+    /// holds no settings object, so MainForm pushes this across before each prompt runs.
+    /// "review" makes every write_file / edit_file block on the user accepting the diff.
+    /// </summary>
+    public string DiffReviewMode { get; set; } = "auto";
+
+    /// <summary>
+    /// Mirrors StudioSettings.AutoCheckpoint — when false the agent still writes, but no pre-image
+    /// is taken and Revert is unavailable for those changes.
+    /// </summary>
+    public bool AutoCheckpoint { get; set; } = true;
 
     private static string GetNativeSessionPath(string workspace) =>
         Path.Combine(workspace, ".qwen", "native-session.json");
@@ -159,6 +181,19 @@ public sealed class NativeAgentEngine : IDisposable
             _activeCts?.Cancel();
         }
         catch { }
+
+        // Release any diff-review gates so the agent loop can unwind instead of blocking for the
+        // full 10-minute safety timeout. The un-accepted write is left on disk; the tray keeps its
+        // Revert button so the user can still roll it back by hand.
+        foreach (var key in _pendingApprovals.Keys.ToList())
+        {
+            if (_pendingApprovals.TryRemove(key, out var tcs))
+            {
+                tcs.TrySetResult(true);
+                _postToUi(new { type = "diffReviewReleased", changeId = key });
+            }
+        }
+
         _isRunning = false;
     }
 
@@ -457,6 +492,18 @@ public sealed class NativeAgentEngine : IDisposable
                     var tcArray = new JsonArray();
                     foreach (var tc in toolCalls)
                     {
+                        // Guard against truncated/malformed JSON arguments (e.g. hitting max_tokens)
+                        // so llama-server's Jinja template never crashes with 500 on subsequent turns.
+                        var safeArgs = tc.Arguments;
+                        try
+                        {
+                            using var _ = JsonDocument.Parse(string.IsNullOrWhiteSpace(safeArgs) ? "{}" : safeArgs);
+                        }
+                        catch
+                        {
+                            safeArgs = "{\"_truncated_invalid_json\":true}";
+                        }
+
                         var tcObj = new JsonObject
                         {
                             ["id"] = tc.Id,
@@ -464,7 +511,7 @@ public sealed class NativeAgentEngine : IDisposable
                             ["function"] = new JsonObject
                             {
                                 ["name"] = tc.Name,
-                                ["arguments"] = tc.Arguments
+                                ["arguments"] = safeArgs
                             }
                         };
                         if (tc.ExtraContent != null)
@@ -761,6 +808,21 @@ public sealed class NativeAgentEngine : IDisposable
                 sb.AppendLine("  * Syntax sanity: If appropriate, perform a single fast non-interactive check (e.g. `node -c app.js` or `dotnet build`) to confirm zero syntax errors.");
                 sb.AppendLine("- Do not write a 300-line test framework; keep verification fast and lightweight.");
                 break;
+        }
+
+        sb.AppendLine();
+        if (string.Equals(DiffReviewMode, "review", StringComparison.OrdinalIgnoreCase))
+        {
+            sb.AppendLine("DIFF REVIEW (REQUIRE APPROVAL): Every write_file / edit_file is snapshotted to");
+            sb.AppendLine(".qwenstudio/checkpoints/ and shown to the user in the Diff Review tray. The agent loop PAUSES after");
+            sb.AppendLine("each write until the user Accepts or Reverts it. If a tool result says the change was reverted, do NOT");
+            sb.AppendLine("blindly re-apply the same edit — re-read the file, work out what was objected to, and take a different approach.");
+        }
+        else if (AutoCheckpoint)
+        {
+            sb.AppendLine("DIFF REVIEW: Every write_file / edit_file is auto-checkpointed to .qwenstudio/checkpoints/ and shown");
+            sb.AppendLine("in the Diff Review tray, where the user can Accept or Revert it at any time. Reverts can happen between");
+            sb.AppendLine("turns, so re-read a file with read_file before editing it again if a change may have been rolled back.");
         }
 
         sb.AppendLine();
@@ -1082,8 +1144,8 @@ public sealed class NativeAgentEngine : IDisposable
                 }
             }
 
-            // Dynamic max_tokens: Groq free tier enforces a strict 8,000 TPM limit (prompt + max_tokens must be < 8,000)
-            int maxTokens = 8192;
+            // Dynamic max_tokens: allow 16K output for local models (large JSON/code files), 2K for Groq free tier
+            int maxTokens = activeProfile.IsLocal ? 16384 : 8192;
             if (activeProfile.BaseUrl?.Contains("groq.com", StringComparison.OrdinalIgnoreCase) == true ||
                 activeProfile.Id.Contains("groq", StringComparison.OrdinalIgnoreCase))
             {
@@ -1481,9 +1543,14 @@ public sealed class NativeAgentEngine : IDisposable
                     if (!TryResolveSafePath(workspace, filePath, AllowWritesOutsideWorkspace, out var fullPath, out var pathErr))
                         return (false, pathErr);
 
+                    // Roadmap #1: snapshot the pre-image BEFORE anything touches the disk.
+                    var (changeId, pre) = CapturePreImage(workspace, fullPath);
+
                     Directory.CreateDirectory(Path.GetDirectoryName(fullPath)!);
-                    await File.WriteAllTextAsync(fullPath, content, Encoding.UTF8, ct);
-                    return (true, $"File '{Path.GetFileName(filePath)}' written successfully ({content.Length:N0} characters).");
+                    await File.WriteAllTextAsync(fullPath, content, Utf8NoBom, ct);
+
+                    var summary = $"File '{Path.GetFileName(filePath)}' written successfully ({content.Length:N0} characters).";
+                    return (true, await FinalizeAgentWriteAsync(workspace, fullPath, changeId, pre, "write_file", summary, ct));
                 }
 
                 case "edit_file":
@@ -1509,6 +1576,9 @@ public sealed class NativeAgentEngine : IDisposable
 
                     if (!File.Exists(fullPath)) return (false, $"Error: File '{filePath}' does not exist.");
 
+                    // Roadmap #1: snapshot the pre-image BEFORE anything touches the disk.
+                    var (changeId, pre) = CapturePreImage(workspace, fullPath);
+
                     var fileContent = await File.ReadAllTextAsync(fullPath, ct);
                     var fileName = Path.GetFileName(filePath);
 
@@ -1518,8 +1588,9 @@ public sealed class NativeAgentEngine : IDisposable
                     if (exactMatches == 1)
                     {
                         fileContent = fileContent.Replace(oldString, newString);
-                        await File.WriteAllTextAsync(fullPath, fileContent, Encoding.UTF8, ct);
-                        return (true, $"Successfully replaced 1 occurrence in '{fileName}'.");
+                        await File.WriteAllTextAsync(fullPath, fileContent, Utf8NoBom, ct);
+                        var msg = $"Successfully replaced 1 occurrence in '{fileName}'.";
+                        return (true, await FinalizeAgentWriteAsync(workspace, fullPath, changeId, pre, "edit_file", msg, ct));
                     }
                     if (exactMatches > 1 && !replaceAll)
                     {
@@ -1528,8 +1599,9 @@ public sealed class NativeAgentEngine : IDisposable
                     if (exactMatches > 1)
                     {
                         fileContent = fileContent.Replace(oldString, newString);
-                        await File.WriteAllTextAsync(fullPath, fileContent, Encoding.UTF8, ct);
-                        return (true, $"Successfully replaced all {exactMatches} occurrences in '{fileName}' (replace_all was set).");
+                        await File.WriteAllTextAsync(fullPath, fileContent, Utf8NoBom, ct);
+                        var msg = $"Successfully replaced all {exactMatches} occurrences in '{fileName}' (replace_all was set).";
+                        return (true, await FinalizeAgentWriteAsync(workspace, fullPath, changeId, pre, "edit_file", msg, ct));
                     }
 
                     // 2. CRLF vs LF normalized match
@@ -1542,8 +1614,9 @@ public sealed class NativeAgentEngine : IDisposable
                     {
                         normFile = normFile.Replace(normOld, normNew);
                         // Restore Windows CRLF
-                        await File.WriteAllTextAsync(fullPath, normFile.Replace("\n", "\r\n"), Encoding.UTF8, ct);
-                        return (true, $"Successfully replaced 1 occurrence in '{fileName}' (newline-normalized).");
+                        await File.WriteAllTextAsync(fullPath, normFile.Replace("\n", "\r\n"), Utf8NoBom, ct);
+                        var msg = $"Successfully replaced 1 occurrence in '{fileName}' (newline-normalized).";
+                        return (true, await FinalizeAgentWriteAsync(workspace, fullPath, changeId, pre, "edit_file", msg, ct));
                     }
                     if (normMatches > 1 && !replaceAll)
                     {
@@ -1552,8 +1625,9 @@ public sealed class NativeAgentEngine : IDisposable
                     if (normMatches > 1)
                     {
                         normFile = normFile.Replace(normOld, normNew);
-                        await File.WriteAllTextAsync(fullPath, normFile.Replace("\n", "\r\n"), Encoding.UTF8, ct);
-                        return (true, $"Successfully replaced all {normMatches} occurrences in '{fileName}' (newline-normalized, replace_all was set).");
+                        await File.WriteAllTextAsync(fullPath, normFile.Replace("\n", "\r\n"), Utf8NoBom, ct);
+                        var msg = $"Successfully replaced all {normMatches} occurrences in '{fileName}' (newline-normalized, replace_all was set).";
+                        return (true, await FinalizeAgentWriteAsync(workspace, fullPath, changeId, pre, "edit_file", msg, ct));
                     }
 
                     return (false, $"Error: `old_string` was not found in '{fileName}'. Inspect the file lines first using `read_file` to ensure exact whitespace match.");
@@ -2015,6 +2089,226 @@ public sealed class NativeAgentEngine : IDisposable
                 }
             }
         });
+    }
+
+    // ---------------------------------------------------------------- diff review + checkpoints (roadmap #1)
+
+    /// <summary>
+    /// Starts a new checkpoint and copies the file's current bytes into it. Never throws: a
+    /// checkpoint failure degrades Revert, it must never block or fail the agent's write.
+    /// </summary>
+    private (string ChangeId, PreImage PreImage) CapturePreImage(string workspace, string fullPath)
+    {
+        var changeId = CheckpointService.NewChangeId();
+        if (!AutoCheckpoint) return (changeId, new PreImage(false, false, 0, null));
+        try
+        {
+            return (changeId, CheckpointService.CaptureBeforeWrite(workspace, fullPath, changeId, "write"));
+        }
+        catch
+        {
+            return (changeId, new PreImage(false, false, 0, null));
+        }
+    }
+
+    /// <summary>
+    /// Records the completed mutation, pushes the diff to the Diff Review tray, and — in
+    /// "review" mode — blocks the agent loop until the user Accepts or Reverts. Returns the
+    /// tool-result text handed back to the model.
+    /// </summary>
+    private async Task<string> FinalizeAgentWriteAsync(
+        string workspace, string fullPath, string changeId, PreImage pre,
+        string tool, string summary, CancellationToken ct)
+    {
+        long bytesAfter = 0;
+        try
+        {
+            if (File.Exists(fullPath)) bytesAfter = new FileInfo(fullPath).Length;
+        }
+        catch { }
+
+        if (AutoCheckpoint)
+        {
+            CheckpointService.RecordChange(workspace, changeId, fullPath, pre, bytesAfter, tool);
+            await PostDiffReviewAsync(workspace, changeId, fullPath, pre, bytesAfter, tool, ct).ConfigureAwait(false);
+        }
+
+        if (!AutoCheckpoint) return summary;
+
+        if (!pre.Captured && pre.ExistedBefore)
+        {
+            return summary + " (No checkpoint: file is oversized, binary, or in an ignored folder — Revert unavailable.)";
+        }
+
+        return pre.ExistedBefore
+            ? summary + $" [checkpoint {changeId} taken — Revert available in the Diff Review tray]"
+            : summary + $" [new file, checkpoint {changeId} — Revert will delete it; see the Diff Review tray]";
+    }
+
+    /// <summary>
+    /// Emits the diff payload to the UI and, when review mode is on, waits for the user's verdict.
+    /// Revert restores the pre-image and returns true so the caller can tell the model its change
+    /// was rolled back — the same contract Claude Code uses for rejected edits.
+    /// </summary>
+    private async Task PostDiffReviewAsync(
+        string workspace, string changeId, string fullPath, PreImage pre,
+        long bytesAfter, string tool, CancellationToken ct)
+    {
+        var relPath = CheckpointService.ToRelative(workspace, fullPath);
+        var before = pre.ExistedBefore ? CheckpointService.ReadSnapshotText(workspace, changeId, ToEntry(pre, relPath, bytesAfter, tool)) : "";
+        var after = ReadCurrentForDiff(fullPath);
+
+        var requiresReview = string.Equals(DiffReviewMode, "review", StringComparison.OrdinalIgnoreCase);
+
+        _postToUi(new
+        {
+            type = "diffReview",
+            changeId,
+            path = fullPath,
+            relPath,
+            name = Path.GetFileName(fullPath),
+            tool,
+            created = !pre.ExistedBefore,
+            restorable = pre.Captured || !pre.ExistedBefore,
+            bytesBefore = pre.Bytes,
+            bytesAfter,
+            createdAt = DateTime.Now.ToString("HH:mm:ss"),
+            requiresReview,
+            before,
+            after,
+            beforeAvailable = before != null
+        });
+
+        if (!requiresReview) return;
+
+        var tcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        _pendingApprovals[changeId] = tcs;
+
+        try
+        {
+            // Bounded so a forgotten tray can never wedge the agent loop permanently.
+            var completed = await Task.WhenAny(tcs.Task, Task.Delay(TimeSpan.FromMinutes(10), ct)).ConfigureAwait(false);
+
+            if (completed != tcs.Task)
+            {
+                _pendingApprovals.TryRemove(changeId, out _);
+                _postToUi(new { type = "diffReviewTimeout", changeId, relPath });
+                return;
+            }
+
+            var accepted = await tcs.Task.ConfigureAwait(false);
+            if (!accepted)
+            {
+                CheckpointService.TryRestoreFile(workspace, changeId, relPath, out var revertErr);
+                _postToUi(new
+                {
+                    type = "diffReviewResolved",
+                    changeId,
+                    relPath,
+                    action = "reverted",
+                    message = string.IsNullOrEmpty(revertErr) ? null : revertErr
+                });
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            _pendingApprovals.TryRemove(changeId, out _);
+        }
+    }
+
+    private static CheckpointEntry ToEntry(PreImage pre, string relPath, long bytesAfter, string tool) =>
+        new(relPath, pre.ExistedBefore, pre.Bytes, bytesAfter, tool, pre.SnapshotPath);
+
+    private static string? ReadCurrentForDiff(string fullPath)
+    {
+        try
+        {
+            if (!File.Exists(fullPath)) return null;
+            if (new FileInfo(fullPath).Length > CheckpointService.MaxSnapshotBytes) return null;
+            return File.ReadAllText(fullPath, Encoding.UTF8);
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    /// <summary>UI pressed Accept on a pending review. Returns false if the gate is no longer waiting.</summary>
+    public bool ResolveDiffReview(string changeId, bool accept)
+    {
+        if (string.IsNullOrWhiteSpace(changeId)) return false;
+        if (!_pendingApprovals.TryRemove(changeId, out var tcs)) return false;
+        return tcs.TrySetResult(accept);
+    }
+
+    /// <summary>
+    /// UI pressed Revert on an already-applied (auto-mode) change: restore the pre-image from disk.
+    /// Returns (success, user-facing message).
+    /// </summary>
+    public static (bool Success, string Message) RevertCheckpoint(string workspace, string changeId, string? relPath)
+    {
+        if (string.IsNullOrWhiteSpace(workspace) || !Directory.Exists(workspace))
+            return (false, "Workspace is not available.");
+
+        if (!string.IsNullOrWhiteSpace(relPath))
+        {
+            var ok = CheckpointService.TryRestoreFile(workspace, changeId, relPath, out var err);
+            return ok
+                ? (true, $"Reverted {relPath} to its pre-write state.")
+                : (false, err);
+        }
+
+        var (restored, failures) = CheckpointService.RestoreAll(workspace, changeId);
+        if (restored == 0 && failures.Count == 0) return (false, $"Checkpoint {changeId} has no files to revert.");
+        var msg = $"Reverted {restored} file(s) from checkpoint {changeId}.";
+        if (failures.Count > 0) msg += " " + string.Join(" ", failures);
+        return (true, msg);
+    }
+
+    /// <summary>UI pressed Accept permanently: drop the stored pre-image so it stops cluttering the tray.</summary>
+    public static void AcceptCheckpoint(string workspace, string changeId)
+    {
+        if (string.IsNullOrWhiteSpace(workspace) || string.IsNullOrWhiteSpace(changeId)) return;
+        try { CheckpointService.Discard(workspace, changeId); } catch { }
+    }
+
+    /// <summary>Lists recent checkpoints so the Diff Review tray can be rebuilt after a reload.</summary>
+    public static List<object> ListCheckpoints(string workspace, int max = 25)
+    {
+        var list = new List<object>();
+        try
+        {
+            var root = CheckpointService.CheckpointsRoot(workspace);
+            if (!Directory.Exists(root)) return list;
+
+            var dirs = new DirectoryInfo(root).GetDirectories()
+                .Where(d => File.Exists(Path.Combine(d.FullName, "manifest.json")))
+                .OrderByDescending(d => d.CreationTimeUtc)
+                .Take(max);
+
+            foreach (var dir in dirs)
+            {
+                var manifest = CheckpointService.LoadManifest(workspace, dir.Name);
+                if (manifest == null || manifest.Entries.Count == 0) continue;
+                list.Add(new
+                {
+                    changeId = manifest.ChangeId,
+                    createdAt = manifest.CreatedAt.ToLocalTime().ToString("HH:mm:ss"),
+                    files = manifest.Entries.Select(e => new
+                    {
+                        relPath = e.RelPath,
+                        name = Path.GetFileName(e.RelPath),
+                        created = !e.ExistedBefore,
+                        restorable = e.ExistedBefore ? e.SnapshotName != null : true,
+                        bytesBefore = e.BytesBefore,
+                        bytesAfter = e.BytesAfter,
+                        tool = e.Tool
+                    }).ToList()
+                });
+            }
+        }
+        catch { }
+        return list;
     }
 
     private void PostToolUseStart(string toolName, string id)

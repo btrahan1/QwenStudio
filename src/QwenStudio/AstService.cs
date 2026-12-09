@@ -15,7 +15,8 @@ public sealed class AstService
 {
     private static readonly HashSet<string> IgnoredDirs = new(StringComparer.OrdinalIgnoreCase)
     {
-        "bin", "obj", "node_modules", ".git", ".vs", ".smoketest", "dist", "build", ".qwen", ".qwenstudio"
+        "bin", "obj", "node_modules", ".git", ".vs", ".smoketest", "dist", "build", ".qwen", ".qwenstudio",
+        "monaco", "vendor", "third_party", "packages"
     };
 
     private readonly System.Collections.Concurrent.ConcurrentDictionary<string, (DateTime LastModifiedUtc, string Skeleton)> _fileAstCache = new(StringComparer.OrdinalIgnoreCase);
@@ -51,15 +52,23 @@ public sealed class AstService
         var files = Directory.EnumerateFiles(workspaceRoot, "*.*", SearchOption.AllDirectories)
             .Where(f => !IsIgnored(f))
             .Where(f => IsCodeFile(f))
+            .Where(f => !f.EndsWith(".min.js", StringComparison.OrdinalIgnoreCase)
+                     && !f.EndsWith(".bundle.js", StringComparison.OrdinalIgnoreCase))
             .Take(maxFiles)
             .ToList();
 
+        const int maxTotalChars = 24000;
+
         foreach (var file in files)
         {
+            if (sb.Length >= maxTotalChars) break;
             try
             {
+                var info = new FileInfo(file);
+                if (info.Length > 250 * 1024) continue; // Skip large/vendored bundles
+
                 var relPath = Path.GetRelativePath(workspaceRoot, file);
-                var lastWrite = File.GetLastWriteTimeUtc(file);
+                var lastWrite = info.LastWriteTimeUtc;
 
                 if (!_fileAstCache.TryGetValue(file, out var cached) || cached.LastModifiedUtc != lastWrite)
                 {
@@ -71,9 +80,13 @@ public sealed class AstService
 
                 if (!string.IsNullOrWhiteSpace(cached.Skeleton))
                 {
-                    sb.AppendLine($"--- {relPath} ---");
-                    sb.AppendLine(cached.Skeleton.Trim());
-                    sb.AppendLine();
+                    var entry = $"--- {relPath} ---\n{cached.Skeleton.Trim()}\n\n";
+                    if (sb.Length + entry.Length > maxTotalChars)
+                    {
+                        sb.AppendLine($"// [Repo map truncated at {maxTotalChars:N0} chars to protect context budget]");
+                        break;
+                    }
+                    sb.Append(entry);
                 }
             }
             catch { }
@@ -168,34 +181,31 @@ public sealed class AstService
     {
         var sb = new StringBuilder();
         var lines = code.Split('\n');
-        int indent = 0;
+        bool inType = false;
 
         foreach (var rawLine in lines)
         {
             var line = rawLine.Trim();
-            if (string.IsNullOrWhiteSpace(line)) continue;
+            if (string.IsNullOrWhiteSpace(line) || line.StartsWith("//")) continue;
 
-            // Namespaces, classes, interfaces, records, enums
-            if (Regex.IsMatch(line, @"^(namespace|public|internal|private|protected)?\s*(sealed|abstract|static)?\s*(class|interface|record|enum|struct)\b"))
+            // Namespaces, classes, interfaces, records, enums, structs
+            if (Regex.IsMatch(line, @"^(namespace|public|internal|private|protected)?\s*(sealed|abstract|static|partial)?\s*(class|interface|record|enum|struct)\b"))
             {
-                sb.AppendLine($"{new string(' ', indent * 2)}{line.TrimEnd('{').Trim()} {{");
-                indent++;
+                var sig = line.TrimEnd('{', ' ');
+                sb.AppendLine(sig);
+                inType = !line.EndsWith(";");
             }
             // Method signatures
-            else if (Regex.IsMatch(line, @"^(public|internal|private|protected)\s+(override|virtual|async|static|sealed)*\s*[\w\<\>\[\],\s]+\s+\w+\s*\(.*?\)") &&
-                     !line.StartsWith("if") && !line.StartsWith("for") && !line.StartsWith("while"))
+            else if (Regex.IsMatch(line, @"^(public|internal|private|protected)\s+(override|virtual|async|static|sealed|new)*\s*[\w\<\>\[\],\?\(\)\s]+\s+\w+\s*\(") &&
+                     !line.StartsWith("if") && !line.StartsWith("for") && !line.StartsWith("while") && !line.StartsWith("return"))
             {
-                sb.AppendLine($"{new string(' ', indent * 2)}{line.TrimEnd('{').Trim()} {{ ... }}");
+                var sig = line.TrimEnd('{', ' ');
+                sb.AppendLine($"{(inType ? "  " : "")}{sig}");
             }
-            // Public properties
-            else if (Regex.IsMatch(line, @"^(public|internal)\s+[\w\<\>\[\]\?]+\s+\w+\s*\{\s*get;"))
+            // Public/internal properties
+            else if (Regex.IsMatch(line, @"^(public|internal)\s+(static\s+)?[\w\<\>\[\]\?]+\s+\w+\s*\{\s*get;"))
             {
-                sb.AppendLine($"{new string(' ', indent * 2)}{line}");
-            }
-            else if (line.StartsWith("}"))
-            {
-                if (indent > 0) indent--;
-                sb.AppendLine($"{new string(' ', indent * 2)}}}");
+                sb.AppendLine($"{(inType ? "  " : "")}{line}");
             }
         }
 

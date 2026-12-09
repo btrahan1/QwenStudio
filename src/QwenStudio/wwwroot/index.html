@@ -460,6 +460,121 @@
       user-select: text;
     }
 
+    /* ---------- Diff Review + Auto-Checkpoint (roadmap #1) ---------- */
+    .diff-tray {
+      background: var(--bg-panel);
+      border-bottom: 1px solid var(--border);
+      max-height: 168px;
+      overflow-y: auto;
+      flex-shrink: 0;
+    }
+
+    .diff-tray-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 5px 10px;
+      font-size: 11px;
+      font-weight: 700;
+      letter-spacing: 0.04em;
+      color: var(--amber);
+      background: var(--bg-elevated);
+      position: sticky;
+      top: 0;
+    }
+
+    .diff-tray-empty {
+      padding: 8px 10px;
+      font-size: 11px;
+      color: var(--text-muted);
+    }
+
+    .diff-row {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      padding: 4px 10px;
+      font-size: 12px;
+      border-top: 1px solid rgba(38, 43, 61, 0.6);
+      cursor: pointer;
+    }
+
+    .diff-row:hover { background: var(--bg-hover); }
+
+    .diff-row.active {
+      background: rgba(99, 102, 241, 0.14);
+      box-shadow: inset 2px 0 0 var(--accent);
+    }
+
+    .diff-row.awaiting { box-shadow: inset 2px 0 0 var(--amber); }
+    .diff-row.awaiting.active { box-shadow: inset 2px 0 0 var(--amber), inset 0 0 0 9999px rgba(245, 158, 11, 0.07); }
+
+    .diff-row-path {
+      flex: 1;
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      min-width: 0;
+    }
+
+    .diff-row-tag {
+      font-size: 10px;
+      font-weight: 700;
+      padding: 1px 5px;
+      border-radius: 3px;
+      background: var(--bg-hover);
+      color: var(--text-muted);
+    }
+
+    .diff-row-tag.new { color: var(--green); background: rgba(16, 185, 129, 0.12); }
+    .diff-row-tag.awaiting { color: var(--amber); background: rgba(245, 158, 11, 0.14); }
+    .diff-row-tag.unrestorable { color: var(--red); background: rgba(239, 68, 68, 0.12); }
+
+    .diff-row-stat { font-family: var(--font-mono); font-size: 10.5px; color: var(--text-muted); white-space: nowrap; }
+    .diff-row-stat .add { color: var(--green); }
+    .diff-row-stat .del { color: var(--red); }
+
+    .diff-banner {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 6px 10px;
+      background: rgba(245, 158, 11, 0.12);
+      border-bottom: 1px solid rgba(245, 158, 11, 0.45);
+      font-size: 12px;
+      flex-shrink: 0;
+    }
+
+    .diff-banner-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .diff-banner-actions { display: flex; gap: 6px; align-items: center; flex-shrink: 0; }
+
+    #monacoDiffHost {
+      flex: 1;
+      width: 100%;
+      height: 100%;
+      display: none;
+    }
+
+    .diff-fallback {
+      flex: 1;
+      overflow: auto;
+      padding: 12px 14px;
+      font-family: var(--font-mono);
+      font-size: 12px;
+      line-height: 1.5;
+      white-space: pre-wrap;
+      user-select: text;
+      background: #0d0f14;
+    }
+
+    .diff-fallback .add { color: var(--green); }
+    .diff-fallback .del { color: var(--red); }
+    .diff-fallback .ctx { color: var(--text-muted); }
+
     /* ---------- Bottom Tabbed Console ("Show Me Da Money") ---------- */
     .console-panel {
       height: 230px;
@@ -886,6 +1001,7 @@
       <div class="telemetry-pill" title="Live Local llama-server Slot Telemetry (Port 8081)">
         <span class="dot" id="gpuDot"></span>
         <span id="gpuStatusText">llama-server: checking…</span>
+        <button id="clearCacheBtn" class="btn" style="padding:1px 6px; font-size:11px; margin-left:4px; line-height:1.3;" onclick="sendHost({action:'clearKvCache'})" title="Clear llama-server KV cache">🧹</button>
       </div>
 
       <!-- Engine Switcher Pill -->
@@ -949,12 +1065,45 @@
         <div class="editor-tabs" id="editorTabs"></div>
         <div style="display:flex; gap:6px; align-items:center;">
           <span id="editorStatusLabel" style="font-size:11px; color:var(--text-muted);"></span>
+          <button class="btn" id="diffTrayToggleBtn" onclick="toggleDiffTray()" title="Agent file changes with Accept / Revert (Ctrl+Shift+D)" style="position:relative;">
+            🔀 Review<span id="diffTrayCount" style="display:none; margin-left:5px; background:var(--amber); color:#14161d; border-radius:8px; padding:0 5px; font-size:10px; font-weight:800;">0</span>
+          </button>
           <button class="btn" onclick="saveCurrentFile()" title="Save File (Ctrl+S)">💾 Save</button>
         </div>
       </div>
 
+      <!-- Diff review tray: every file the agent wrote, newest first -->
+      <div class="diff-tray" id="diffTray" hidden>
+        <div class="diff-tray-head">
+          <span id="diffTraySummary">AGENT CHANGES</span>
+          <div style="display:flex; gap:6px; align-items:center;">
+            <select id="diffModeSelect" onchange="onDiffModeChanged(this.value)" title="Auto: apply immediately, Revert stays available · Require approval: the agent waits for you before each write continues · Off: no checkpoints" style="font-size:11px; padding:2px 4px; background:var(--bg-panel); color:var(--text); border:1px solid var(--border); border-radius:4px;">
+              <option value="auto">Auto · Revert available</option>
+              <option value="review">Require approval</option>
+              <option value="off">Off</option>
+            </select>
+            <button class="btn" style="padding:2px 8px; font-size:11px;" onclick="acceptAllDiffs()" title="Keep every change and clear the stored checkpoints">✅ Accept all</button>
+            <button class="btn" style="padding:2px 8px; font-size:11px;" onclick="revertAllDiffs()" title="Restore every file to its state before the agent touched it">↩ Revert all</button>
+            <button class="btn" style="padding:2px 8px; font-size:11px;" onclick="toggleDiffTray(true)" title="Hide tray">✕</button>
+          </div>
+        </div>
+        <div id="diffTrayList"></div>
+      </div>
+
       <div class="editor-container">
+        <!-- Amber bar shown only while a diff is on screen; carries Accept / Revert -->
+        <div class="diff-banner" id="diffBanner" hidden>
+          <span class="diff-banner-text" id="diffBannerText"></span>
+          <div class="diff-banner-actions">
+            <button class="btn" id="diffRevertBtn" onclick="revertActiveDiff()" title="Restore the file to exactly what it was before this write">↩ Revert</button>
+            <button class="btn btn-primary" id="diffAcceptBtn" onclick="acceptActiveDiff()" title="Keep the change and clear its checkpoint">✅ Accept</button>
+            <button class="btn" onclick="closeDiffView()" title="Back to the editor (Esc)">✕ Close</button>
+          </div>
+        </div>
+
         <div id="monacoHost"></div>
+        <div id="monacoDiffHost"></div>
+        <div class="diff-fallback" id="diffFallback" hidden></div>
         <textarea id="fallbackEditor" spellcheck="false"></textarea>
       </div>
 
@@ -1167,6 +1316,14 @@
     let openTabs = []; // { path, name, content }
     let activeTabPath = null;
 
+    // Diff review + auto-checkpoint state (roadmap #1). Declared up here because the Monaco
+    // boot path can call enableFallbackEditor() synchronously, before later `let`s initialise.
+    let diffChanges = [];        // newest first
+    let activeDiffId = null;
+    let diffTrayVisible = false;
+    let monacoDiffEditor = null;
+    let fallbackEditorActive = false;
+
     // Active streaming assistant message DOM references
     let activeAssistantCard = null;
     let activeThinkingEl = null;
@@ -1225,10 +1382,16 @@
 
     function enableFallbackEditor(reason) {
       const fb = document.getElementById('fallbackEditor');
-      if (fb.style.display === 'block') return;
+      if (fallbackEditorActive) return;
+      fallbackEditorActive = true;
       document.getElementById('monacoHost').style.display = 'none';
       fb.style.display = 'block';
       console.warn('QwenStudio: falling back to plain textarea editor —', reason);
+      // A diff may already be on screen; the text fallback can still show it.
+      if (activeDiffId) {
+        const entry = diffChanges.find(c => c.changeId === activeDiffId);
+        if (entry) renderActiveDiff(entry);
+      }
     }
 
     function sendHost(payload) {
@@ -1253,6 +1416,7 @@
           updateEngineUi();
           updateTestModeUi();
           updateRouletteUi();
+          updateDiffModeUi();
           break;
 
         case 'workspaceChanged':
@@ -1263,6 +1427,11 @@
           openTabs = [];
           activeTabPath = null;
           renderEditorTabs();
+          // Checkpoints belong to the previous workspace — drop the tray with them.
+          diffChanges = [];
+          activeDiffId = null;
+          setCenterPaneMode('code');
+          renderDiffTray();
           setEditorContent("// Workspace switched to " + currentWorkspace, "plaintext");
           // Focus the prompt box ready for immediate user instructions
           const promptInputEl = document.getElementById('promptInput');
@@ -1299,6 +1468,31 @@
         case 'fileSaved':
           document.getElementById('editorStatusLabel').textContent = 'Saved ✓';
           setTimeout(() => { document.getElementById('editorStatusLabel').textContent = ''; }, 2000);
+          break;
+
+        // ---- Diff review + auto-checkpoint (roadmap #1) ----
+        case 'diffReview':
+          handleDiffReview(msg);
+          break;
+
+        case 'checkpointList':
+          handleCheckpointList(msg.checkpoints);
+          break;
+
+        case 'diffReviewResolved':
+          handleDiffReviewResolved(msg);
+          break;
+
+        case 'diffReviewTimeout':
+          diffChanges.forEach(c => { if (c.changeId === msg.changeId) c.status = 'applied'; });
+          renderDiffTray();
+          addSystemNotice(`⏱ <strong>Review timed out</strong> — <code>${escapeHtml(msg.relPath || '')}</code> was left on disk. Revert it from the Review tray if needed.`);
+          appendConsole('conBodyStderr', `[DIFF] Review timed out after 10 min: ${msg.relPath}`, 'err');
+          break;
+
+        case 'diffReviewReleased':
+          diffChanges.forEach(c => { if (c.changeId === msg.changeId && c.status === 'awaiting') c.status = 'applied'; });
+          renderDiffTray();
           break;
 
         case 'sourceCopied': {
@@ -1424,6 +1618,20 @@
           updateTelemetryBar(msg);
           break;
 
+        case 'kvCacheCleared': {
+          const btn = document.getElementById('clearCacheBtn');
+          if (btn) {
+            btn.textContent = msg.ok ? '✓' : '!';
+            setTimeout(() => { btn.textContent = '🧹'; }, 1800);
+          }
+          appendConsole('conBodyTools',
+            msg.ok
+              ? `🧹 Cleared llama-server KV cache for ${msg.model} (${msg.method}).`
+              : `⚠️ Failed to clear KV cache${msg.message ? ': ' + msg.message : ''}`,
+            msg.ok ? 'sys' : 'err');
+          break;
+        }
+
         case 'nativeTokenUsage': {
           // Counts come from the provider's own `usage` block, not a chars/4 estimate.
           const fmt = n => (n || 0).toLocaleString();
@@ -1448,6 +1656,7 @@
           updateEngineUi();
           updateTestModeUi();
           updateRouletteUi();
+          updateDiffModeUi();
           closeSettingsModal();
           break;
 
@@ -1636,6 +1845,15 @@
         existing = { path, name, content };
         openTabs.push(existing);
       }
+
+      // A diff is on screen: refresh the tab data but never steal the centre pane from a
+      // change the user is mid-review on.
+      if (activeDiffId) {
+        renderEditorTabs();
+        appendConsole('conBodyTools', `[EDITOR] ${name} updated on disk — kept out of the way while a diff is open`, 'sys');
+        return;
+      }
+
       activeTabPath = path;
       renderEditorTabs();
       setEditorContent(content, detectLanguage(name));
@@ -1649,6 +1867,8 @@
         el.className = 'editor-tab' + (tab.path === activeTabPath ? ' active' : '');
         el.innerHTML = `<span>${escapeHtml(tab.name)}</span><span class="close-tab">✕</span>`;
         el.onclick = (e) => {
+          // Clicking a tab always returns you to the code editor.
+          if (activeDiffId) { activeDiffId = null; setCenterPaneMode('code'); renderDiffTray(); }
           if (e.target.classList.contains('close-tab')) {
             openTabs = openTabs.filter(t => t.path !== tab.path);
             if (activeTabPath === tab.path) {
@@ -1694,6 +1914,429 @@
       if (tab) tab.content = content;
       sendHost({ action: 'saveFile', path: activeTabPath, content });
     }
+
+    // ==========================================================================
+    // DIFF REVIEW + AUTO-CHECKPOINT (roadmap #1)
+    //
+    // Every write_file / edit_file is pre-imaged into .qwenstudio/checkpoints/
+    // by the C# host and pushed here as a `diffReview` packet. The tray lists
+    // them; the centre pane swaps to Monaco's createDiffEditor on demand.
+    //
+    // mode "auto"   → applied immediately, Revert stays available
+    // mode "review" → the agent loop is parked until Accept / Revert
+    // ==========================================================================
+
+    const MAX_DIFF_CHARS = 1.5 * 1024 * 1024;
+
+    function handleDiffReview(msg) {
+      diffChanges = diffChanges.filter(c => !(c.changeId === msg.changeId && c.relPath === msg.relPath));
+      diffChanges.unshift({
+        changeId: msg.changeId,
+        relPath: msg.relPath || msg.name,
+        path: msg.path,
+        name: msg.name,
+        tool: msg.tool || 'write_file',
+        created: !!msg.created,
+        restorable: msg.restorable !== false,
+        bytesBefore: msg.bytesBefore || 0,
+        bytesAfter: msg.bytesAfter || 0,
+        createdAt: msg.createdAt || '',
+        requiresReview: !!msg.requiresReview,
+        before: typeof msg.before === 'string' ? msg.before : null,
+        after: typeof msg.after === 'string' ? msg.after : null,
+        status: msg.requiresReview ? 'awaiting' : 'applied'
+      });
+      if (diffChanges.length > 60) diffChanges = diffChanges.slice(0, 60);
+
+      renderDiffTray();
+
+      if (msg.requiresReview) {
+        diffTrayVisible = true;
+        openDiffView(msg.changeId);
+        addSystemNotice(
+          `⏸ <strong>Awaiting your review</strong><br/>The agent wrote <code>${escapeHtml(msg.relPath || msg.name)}</code> ` +
+          `and the loop is paused. Accept to continue, or Revert to roll the file back.`);
+        appendConsole('conBodyTools', `⏸ Diff awaiting review: ${msg.relPath} (agent loop parked)`, 'sys');
+      } else {
+        appendConsole('conBodyTools',
+          `🔀 ${msg.created ? 'created' : 'modified'} ${msg.relPath} ` +
+          `(+${(msg.bytesAfter || 0).toLocaleString()} / -${(msg.bytesBefore || 0).toLocaleString()} bytes) — checkpoint ${msg.changeId}`, 'sys');
+      }
+    }
+
+    function handleCheckpointList(items) {
+      // Rebuilds the tray after a reload. Entries have no text payloads; opening one re-reads it.
+      (items || []).forEach(cp => {
+        if (diffChanges.some(c => c.changeId === cp.changeId)) return;
+        (cp.files || []).forEach(f => {
+          diffChanges.push({
+            changeId: cp.changeId,
+            relPath: f.relPath,
+            path: null,
+            name: f.name,
+            tool: f.tool || 'write_file',
+            created: !!f.created,
+            restorable: f.restorable !== false,
+            bytesBefore: f.bytesBefore || 0,
+            bytesAfter: f.bytesAfter || 0,
+            createdAt: cp.createdAt || '',
+            requiresReview: false,
+            before: null,
+            after: null,
+            status: 'applied',
+            stale: true
+          });
+        });
+      });
+      renderDiffTray();
+    }
+
+    function handleDiffReviewResolved(msg) {
+      const entry = diffChanges.find(c => c.changeId === msg.changeId && (!msg.relPath || c.relPath === msg.relPath));
+      if (entry) {
+        entry.status = msg.action === 'accepted' ? 'accepted' : (msg.action === 'reverted' ? 'reverted' : 'failed');
+        if (msg.message) entry.note = msg.message;
+      }
+
+      if (msg.action === 'reverted') {
+        appendConsole('conBodyTools', `↩ Reverted ${msg.relPath || msg.changeId} to its pre-write state`, 'sys');
+        if (activeDiffId === msg.changeId) {
+          refreshActiveDiff().catch(() => {});
+        }
+      } else if (msg.action === 'revertFailed') {
+        appendConsole('conBodyStderr', `[CHECKPOINT] Revert failed: ${msg.message || msg.relPath}`, 'err');
+      } else if (msg.action === 'accepted') {
+        appendConsole('conBodyTools', `✅ Accepted ${msg.relPath || msg.changeId} — checkpoint cleared`, 'sys');
+        if (activeDiffId === msg.changeId) closeDiffView();
+      }
+
+      // Drop settled entries so the tray only holds things worth acting on.
+      diffChanges = diffChanges.filter(c => c.status === 'awaiting' || c.status === 'applied');
+      renderDiffTray();
+    }
+
+    function renderDiffTray() {
+      const list = document.getElementById('diffTrayList');
+      const tray = document.getElementById('diffTray');
+      const count = diffChanges.length;
+      const awaiting = diffChanges.filter(c => c.status === 'awaiting').length;
+
+      const badge = document.getElementById('diffTrayCount');
+      badge.textContent = String(count);
+      badge.style.display = count > 0 ? 'inline-block' : 'none';
+      badge.style.background = awaiting > 0 ? 'var(--red)' : 'var(--amber)';
+
+      const btn = document.getElementById('diffTrayToggleBtn');
+      btn.style.borderColor = awaiting > 0 ? 'var(--red)' : '';
+      btn.style.color = awaiting > 0 ? 'var(--red)' : '';
+
+      document.getElementById('diffTraySummary').textContent =
+        count === 0 ? 'AGENT CHANGES'
+          : `AGENT CHANGES — ${count} file(s)` + (awaiting ? ` · ${awaiting} awaiting decision` : ' · Revert available');
+
+      if (diffTrayVisible) tray.hidden = false;
+      if (count === 0 && !diffTrayVisible) { tray.hidden = true; return; }
+
+      list.innerHTML = '';
+      if (count === 0) {
+        list.innerHTML = '<div class="diff-tray-empty">No agent changes yet. Files the agent writes will appear here with Accept / Revert.</div>';
+        return;
+      }
+
+      diffChanges.forEach(c => {
+        const row = document.createElement('div');
+        const stats = computeLineStats(c.before, c.after);
+        row.className = 'diff-row' + (c.changeId === activeDiffId ? ' active' : '') + (c.status === 'awaiting' ? ' awaiting' : '');
+        row.onclick = () => openDiffView(c.changeId);
+
+        const tags = [];
+        if (c.status === 'awaiting') tags.push('<span class="diff-row-tag awaiting">AWAITING</span>');
+        if (c.created) tags.push('<span class="diff-row-tag new">NEW</span>');
+        if (!c.restorable) tags.push('<span class="diff-row-tag unrestorable" title="Oversized, binary, or ignored — cannot be reverted">NO SNAPSHOT</span>');
+
+        row.innerHTML =
+          `<span class="diff-row-path" title="${escapeHtml(c.relPath)}">${escapeHtml(c.relPath)}</span>` +
+          tags.join('') +
+          (stats.known ? `<span class="diff-row-stat"><span class="add">+${stats.add}</span> <span class="del">−${stats.del}</span></span>`
+                       : `<span class="diff-row-stat">${(c.bytesAfter || 0).toLocaleString()} B</span>`) +
+          `<span class="diff-row-stat">${escapeHtml(c.createdAt || '')}</span>` +
+          `<button class="btn" style="padding:1px 7px;font-size:11px;" onclick="event.stopPropagation();revertDiff('${escapeHtml(c.changeId)}','${escapeHtml(c.relPath)}')" title="Restore pre-write state">↩</button>` +
+          `<button class="btn" style="padding:1px 7px;font-size:11px;" onclick="event.stopPropagation();acceptDiff('${escapeHtml(c.changeId)}','${escapeHtml(c.relPath)}')" title="Keep and clear checkpoint">✓</button>`;
+        list.appendChild(row);
+      });
+    }
+
+    function computeLineStats(before, after) {
+      if (typeof before !== 'string' || typeof after !== 'string') return { known: false, add: 0, del: 0 };
+      if (before.length > MAX_DIFF_CHARS || after.length > MAX_DIFF_CHARS) return { known: false, add: 0, del: 0 };
+
+      const a = before.split('\n');
+      const b = after.split('\n');
+      const n = a.length, m = b.length;
+      if (n * m > 4000000) return { known: false, add: 0, del: 0 };
+
+      // Longest common subsequence → added / removed line counts.
+      const dp = new Uint32Array((n + 1) * (m + 1));
+      const at = (i, j) => i * (m + 1) + j;
+      for (let i = n - 1; i >= 0; i--) {
+        for (let j = m - 1; j >= 0; j--) {
+          dp[at(i, j)] = a[i] === b[j] ? dp[at(i + 1, j + 1)] + 1
+                                      : Math.max(dp[at(i + 1, j)], dp[at(i, j + 1)]);
+        }
+      }
+      let i = 0, j = 0, add = 0, del = 0;
+      while (i < n && j < m) {
+        if (a[i] === b[j]) { i++; j++; }
+        else if (dp[at(i + 1, j)] >= dp[at(i, j + 1)]) { del++; i++; }
+        else { add++; j++; }
+      }
+      add += (m - j);
+      del += (n - i);
+      return { known: true, add, del };
+    }
+
+    function toggleDiffTray(forceHide) {
+      diffTrayVisible = forceHide === true ? false : !diffTrayVisible;
+      const tray = document.getElementById('diffTray');
+      tray.hidden = !diffTrayVisible;
+      if (diffTrayVisible) {
+        renderDiffTray();
+        // Re-sync with whatever is actually on disk in .qwenstudio/checkpoints/
+        sendHost({ action: 'listCheckpoints' });
+      }
+    }
+
+    function updateDiffModeUi() {
+      if (!studioSettings) return;
+      const sel = document.getElementById('diffModeSelect');
+      if (!sel) return;
+      const mode = (studioSettings.DiffReviewMode || 'auto').toLowerCase();
+      sel.value = (mode === 'review' || mode === 'off') ? mode : 'auto';
+      sel.style.borderColor = mode === 'review' ? 'var(--amber)' : 'var(--border)';
+    }
+
+    function onDiffModeChanged(mode) {
+      if (!studioSettings) return;
+      studioSettings.DiffReviewMode = mode;
+      studioSettings.AutoCheckpoint = mode !== 'off';
+      updateDiffModeUi();
+      sendHost({ action: 'saveSettings', settings: studioSettings });
+      const label = mode === 'review'
+        ? '<strong style="color:var(--amber)">Require approval</strong> — the agent now pauses after every write until you Accept or Revert'
+        : mode === 'off'
+          ? '<strong style="color:var(--red)">Off</strong> — no checkpoints are taken and Diff Review is disabled'
+          : '<strong>Auto</strong> — writes apply immediately, Revert stays available from the tray';
+      appendConsole('conBodyTools', `🔀 Diff review mode → ${mode}`, 'sys');
+      addSystemNotice(`🔀 <strong>Diff Review:</strong> ${label}`);
+    }
+
+    function ensureMonacoDiffEditor() {
+      if (!monacoReady || typeof monaco === 'undefined') return null;
+      if (monacoDiffEditor) return monacoDiffEditor;
+      try {
+        monacoDiffEditor = monaco.editor.createDiffEditor(document.getElementById('monacoDiffHost'), {
+          theme: 'vs-dark',
+          renderSideBySide: true,
+          readOnly: true,
+          automaticLayout: true,
+          fontSize: 13,
+          fontFamily: "'Cascadia Code', Consolas, monospace",
+          minimap: { enabled: false },
+          scrollBeyondLastLine: false,
+          renderOverviewRuler: true,
+          originalEditable: false,
+          renderIndicators: true,
+          ignoreTrimWhitespace: false
+        });
+        return monacoDiffEditor;
+      } catch (e) {
+        console.warn('QwenStudio: createDiffEditor unavailable —', e);
+        return null;
+      }
+    }
+
+    function setCenterPaneMode(mode) {
+      document.getElementById('monacoHost').style.display =
+        (mode !== 'code' || fallbackEditorActive) ? 'none' : '';
+      document.getElementById('fallbackEditor').style.display =
+        (mode === 'code' && fallbackEditorActive) ? 'block' : 'none';
+      document.getElementById('monacoDiffHost').style.display = mode === 'diff' ? 'block' : 'none';
+      document.getElementById('diffFallback').hidden = mode !== 'diffFallback';
+      document.getElementById('diffBanner').hidden = mode === 'code';
+    }
+
+    async function openDiffView(changeId) {
+      const entry = diffChanges.find(c => c.changeId === changeId);
+      if (!entry) return;
+
+      activeDiffId = changeId;
+      diffTrayVisible = true;
+      document.getElementById('diffTray').hidden = false;
+
+      // Pull the two sides on demand — restored checkpoints never carry text in the list packet.
+      if (entry.before === null || entry.after === null) {
+        try {
+          const resp = await fetch(`diff-payload?change=${encodeURIComponent(changeId)}&path=${encodeURIComponent(entry.relPath)}`);
+          if (resp.ok) {
+            const data = await resp.json();
+            entry.before = data.before === null || data.before === undefined ? null : String(data.before);
+            entry.after = data.after === null || data.after === undefined ? null : String(data.after);
+            if (typeof data.created === 'boolean') entry.created = data.created;
+            if (typeof data.restorable === 'boolean') entry.restorable = data.restorable;
+          } else {
+            appendConsole('conBodyStderr', `[DIFF] Payload unavailable for ${entry.relPath} (HTTP ${resp.status})`, 'err');
+          }
+        } catch (e) {
+          appendConsole('conBodyStderr', `[DIFF] Could not load payload for ${entry.relPath}: ${e.message}`, 'err');
+        }
+      }
+
+      renderDiffTray();
+      renderActiveDiff(entry);
+    }
+
+    function renderActiveDiff(entry) {
+      const banner = document.getElementById('diffBannerText');
+      const stats = computeLineStats(entry.before, entry.after);
+      const modeLabel = entry.status === 'awaiting'
+        ? '<strong style="color:var(--red)">⏸ AGENT PAUSED — accept or revert to continue</strong>'
+        : (entry.status === 'applied' ? 'applied · revert available' : entry.status);
+
+      banner.innerHTML =
+        `🔀 <strong>${escapeHtml(entry.name)}</strong> ` +
+        `<span style="color:var(--text-muted);font-family:var(--font-mono);font-size:11px;">${escapeHtml(entry.relPath)}</span> · ` +
+        (entry.created ? '<span style="color:var(--green)">new file</span> · ' : '') +
+        (stats.known ? `<span style="color:var(--green)">+${stats.add}</span> <span style="color:var(--red)">−${stats.del}</span> · ` : '') +
+        `${modeLabel}`;
+
+      const revertBtn = document.getElementById('diffRevertBtn');
+      revertBtn.disabled = !entry.restorable;
+      revertBtn.title = entry.restorable
+        ? 'Restore the file to exactly what it was before this write'
+        : 'No snapshot stored (oversized, binary, or an ignored path)';
+
+      const before = typeof entry.before === 'string' ? entry.before : '';
+      const after = typeof entry.after === 'string' ? entry.after : '';
+      const payloadTooBig = before.length > MAX_DIFF_CHARS || after.length > MAX_DIFF_CHARS;
+
+      const diffEditor = payloadTooBig ? null : ensureMonacoDiffEditor();
+      if (!diffEditor) {
+        setCenterPaneMode('diffFallback');
+        renderDiffFallback(entry, before, after, payloadTooBig);
+        return;
+      }
+
+      setCenterPaneMode('diff');
+      try {
+        const lang = detectLanguage(entry.name);
+        const modelUris = monacoDiffEditor.getModel();
+        const original = (modelUris && modelUris.original)
+          || monaco.editor.createModel(before, lang);
+        const modified = (modelUris && modelUris.modified)
+          || monaco.editor.createModel(after, lang);
+        monaco.editor.setModelLanguage(original, lang);
+        monaco.editor.setModelLanguage(modified, lang);
+        original.setValue(before);
+        modified.setValue(after);
+        monacoDiffEditor.setModel({ original, modified });
+        monacoDiffEditor.layout();
+      } catch (e) {
+        setCenterPaneMode('diffFallback');
+        renderDiffFallback(entry, before, after, false, e && e.message);
+      }
+    }
+
+    function renderDiffFallback(entry, before, after, tooBig, err) {
+      const host = document.getElementById('diffFallback');
+      if (tooBig) {
+        host.textContent = `Diff too large to display (${(before.length + after.length).toLocaleString()} chars).\nFile: ${entry.relPath}`;
+        return;
+      }
+      const lines = buildUnifiedDiff(before.split('\n'), after.split('\n'), 3, 4000);
+      host.innerHTML = lines.length
+        ? lines.map(l => {
+            const cls = l.startsWith('+') ? 'add' : (l.startsWith('-') ? 'del' : (l.startsWith('@@') ? 'ctx' : ''));
+            return `<span class="${cls}">${escapeHtml(l)}</span>`;
+          }).join('\n')
+        : escapeHtml('No textual difference detected.');
+      if (err) host.innerHTML += `\n<span class="ctx">(Monaco diff editor unavailable: ${escapeHtml(err)})</span>`;
+    }
+
+    function buildUnifiedDiff(a, b, context, maxLines) {
+      // Minimal LCS-based unified diff for the textarea fallback path only.
+      const n = a.length, m = b.length;
+      if (n * m > 4000000) return [`(diff too large for fallback view: ${n} vs ${m} lines)`];
+      const dp = new Uint32Array((n + 1) * (m + 1));
+      const at = (i, j) => i * (m + 1) + j;
+      for (let i = n - 1; i >= 0; i--) {
+        for (let j = m - 1; j >= 0; j--) {
+          dp[at(i, j)] = a[i] === b[j] ? dp[at(i + 1, j + 1)] + 1 : Math.max(dp[at(i + 1, j)], dp[at(i, j + 1)]);
+        }
+      }
+      const out = [];
+      let i = 0, j = 0;
+      while (i < n && j < m && out.length < maxLines) {
+        if (a[i] === b[j]) { i++; j++; }
+        else if (dp[at(i + 1, j)] >= dp[at(i, j + 1)]) { out.push('-' + a[i]); i++; }
+        else { out.push('+' + b[j]); j++; }
+      }
+      while (i < n && out.length < maxLines) { out.push('-' + a[i]); i++; }
+      while (j < m && out.length < maxLines) { out.push('+' + b[j]); j++; }
+      if (out.length >= maxLines) out.push(`… truncated (${(n - i) + (m - j)} more changed lines) …`);
+      return out;
+    }
+
+    async function refreshActiveDiff() {
+      const entry = diffChanges.find(c => c.changeId === activeDiffId);
+      if (!entry) return;
+      entry.before = null;
+      entry.after = null;
+      await openDiffView(entry.changeId);
+    }
+
+    function closeDiffView() {
+      activeDiffId = null;
+      setCenterPaneMode('code');
+      if (monacoEditor) monacoEditor.layout();
+      const tab = openTabs.find(t => t.path === activeTabPath);
+      if (tab) setEditorContent(tab.content, detectLanguage(tab.name));
+    }
+
+    function acceptDiff(changeId, relPath) {
+      sendHost({ action: 'acceptDiff', changeId, path: relPath });
+    }
+
+    function revertDiff(changeId, relPath) {
+      if (!confirm('Revert this file to exactly what it was before the agent wrote it?')) return;
+      sendHost({ action: 'revertDiff', changeId, path: relPath });
+    }
+
+    function acceptActiveDiff() {
+      if (!activeDiffId) return;
+      const entry = diffChanges.find(c => c.changeId === activeDiffId);
+      acceptDiff(activeDiffId, entry ? entry.relPath : null);
+    }
+
+    function revertActiveDiff() {
+      if (!activeDiffId) return;
+      const entry = diffChanges.find(c => c.changeId === activeDiffId);
+      if (!entry || !entry.restorable) return;
+      revertDiff(activeDiffId, entry.relPath);
+    }
+
+    function acceptAllDiffs() {
+      const ids = [...new Set(diffChanges.map(c => c.changeId))];
+      if (!ids.length) return;
+      ids.forEach(id => sendHost({ action: 'acceptDiff', changeId: id }));
+    }
+
+    function revertAllDiffs() {
+      const ids = [...new Set(diffChanges.map(c => c.changeId))];
+      if (!ids.length) return;
+      if (!confirm(`Revert ${ids.length} checkpoint(s) — every file the agent wrote goes back to its pre-write state?`)) return;
+      ids.forEach(id => sendHost({ action: 'revertDiff', changeId: id }));
+    }
+
 
     function createStreamingAssistantCard(modelName) {
       const stream = document.getElementById('chatStream');
@@ -2157,7 +2800,13 @@
     document.addEventListener('keydown', e => {
       if (e.key === 'Escape') {
         const lb = document.querySelector('.lightbox');
-        if (lb) lb.remove();
+        if (lb) { lb.remove(); return; }
+        if (activeDiffId) { closeDiffView(); return; }
+      }
+      // Ctrl+Shift+D → toggle the Diff Review tray (roadmap #1)
+      if ((e.ctrlKey || e.metaKey) && e.shiftKey && (e.key === 'D' || e.key === 'd')) {
+        e.preventDefault();
+        toggleDiffTray();
       }
     });
 

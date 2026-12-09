@@ -1,4 +1,4 @@
-﻿using System.Diagnostics;
+using System.Diagnostics;
 using System.Net.Http;
 using System.Text;
 using System.Text.Json;
@@ -155,6 +155,13 @@ public sealed class MainForm : Form
             wwwroot,
             CoreWebView2HostResourceAccessKind.Allow);
 
+        // Diff Review payloads (roadmap #1): the tray lists changes cheaply and fetches the two
+        // sides of a diff only when the user actually opens one. A virtual-host mapping cannot
+        // serve .qwenstudio/ (it is outside wwwroot), so this intercepts /diff-payload and reads
+        // the checkpoint folder directly — no 10 MB of file text pushed into the WebView per write.
+        _webView.CoreWebView2.WebResourceRequested += OnDiffPayloadRequest;
+        _webView.CoreWebView2.AddWebResourceRequestedFilter("*diff-payload*", CoreWebView2WebResourceContext.All);
+
         _webView.Source = new Uri("https://qwenstudio.local/index.html");
         SetupWorkspaceWatcher(_currentWorkspace);
         Task.Run(() =>
@@ -163,6 +170,81 @@ public sealed class MainForm : Form
             GenerateWorkspaceSkeleton(_currentWorkspace);
         });
         _telemetryTimer.Start();
+    }
+
+    /// <summary>
+    /// Serves <c>/diff-payload?change=&lt;id&gt;&amp;path=&lt;rel&gt;</c> to the Diff Review tray: the
+    /// checkpoint pre-image plus the file's current bytes, as JSON. Reads are workspace-contained.
+    /// </summary>
+    private void OnDiffPayloadRequest(object? sender, CoreWebView2WebResourceRequestedEventArgs e)
+    {
+        const int maxDiffBytes = 4 * 1024 * 1024;
+        try
+        {
+            var uri = new Uri(e.Request.Uri);
+            if (!uri.AbsolutePath.EndsWith("/diff-payload", StringComparison.OrdinalIgnoreCase)) return;
+
+            var changeId = GetQueryValue(uri.Query, "change");
+            var relPath = GetQueryValue(uri.Query, "path");
+
+            string? before = null;
+            string? after = null;
+            bool created = false, restorable = false;
+
+            var manifest = CheckpointService.LoadManifest(_currentWorkspace, changeId);
+            var entry = manifest?.Entries.FirstOrDefault(en =>
+                string.Equals(en.RelPath, relPath, StringComparison.OrdinalIgnoreCase));
+
+            if (entry != null)
+            {
+                created = !entry.ExistedBefore;
+                restorable = entry.ExistedBefore ? entry.SnapshotName is { Length: > 0 } : true;
+                before = entry.ExistedBefore
+                    ? CheckpointService.ReadSnapshotText(_currentWorkspace, changeId, entry)
+                    : "";
+                after = CheckpointService.ReadCurrentText(_currentWorkspace, entry.RelPath);
+            }
+
+            var payload = new JsonObject
+            {
+                ["changeId"] = changeId,
+                ["relPath"] = relPath,
+                ["found"] = entry != null,
+                ["created"] = created,
+                ["restorable"] = restorable,
+                ["truncated"] = (before?.Length ?? 0) > maxDiffBytes || (after?.Length ?? 0) > maxDiffBytes
+            };
+            if (before != null) payload["before"] = before.Length > maxDiffBytes ? before[..maxDiffBytes] : before;
+            if (after != null) payload["after"] = after.Length > maxDiffBytes ? after[..maxDiffBytes] : after;
+
+            var bytes = Encoding.UTF8.GetBytes(payload.ToJsonString());
+            var stream = new MemoryStream(bytes);
+            e.Response = _webView.CoreWebView2.Environment.CreateWebResourceResponse(
+                stream, 200, "OK", "Content-Type: application/json; charset=utf-8");
+        }
+        catch
+        {
+            try
+            {
+                e.Response = _webView.CoreWebView2.Environment.CreateWebResourceResponse(null, 404, "Not Found", "");
+            }
+            catch { }
+        }
+    }
+
+    private static string GetQueryValue(string query, string key)
+    {
+        if (string.IsNullOrEmpty(query)) return string.Empty;
+        foreach (var part in query.TrimStart('?').Split('&', StringSplitOptions.RemoveEmptyEntries))
+        {
+            var eq = part.IndexOf('=');
+            if (eq <= 0) continue;
+            if (string.Equals(Uri.UnescapeDataString(part[..eq]), key, StringComparison.OrdinalIgnoreCase))
+            {
+                return Uri.UnescapeDataString(part[(eq + 1)..]).Replace('+', ' ');
+            }
+        }
+        return string.Empty;
     }
 
     private void OnWebMessageReceived(object? sender, CoreWebView2WebMessageReceivedEventArgs e)
@@ -237,6 +319,60 @@ public sealed class MainForm : Form
 
                 case "refreshFiles":
                     SendFileTree();
+                    break;
+
+                // ---- Diff review + auto-checkpoint (roadmap #1) ----
+
+                case "acceptDiff":
+                    var acceptId = json?["changeId"]?.GetValue<string>();
+                    if (!string.IsNullOrWhiteSpace(acceptId))
+                    {
+                        // Unblocks the agent loop if it is parked in "review" mode, then drops the
+                        // stored pre-image — the user has signed off on the change.
+                        _nativeAgentEngine.ResolveDiffReview(acceptId, true);
+                        NativeAgentEngine.AcceptCheckpoint(_currentWorkspace, acceptId);
+                        PostToUi(new
+                        {
+                            type = "diffReviewResolved",
+                            changeId = acceptId,
+                            relPath = json?["path"]?.GetValue<string>(),
+                            action = "accepted"
+                        });
+                        PostToUi(new { type = "checkpointList", checkpoints = NativeAgentEngine.ListCheckpoints(_currentWorkspace) });
+                    }
+                    break;
+
+                case "revertDiff":
+                    var revertId = json?["changeId"]?.GetValue<string>();
+                    var revertPath = json?["path"]?.GetValue<string>();
+                    if (!string.IsNullOrWhiteSpace(revertId))
+                    {
+                        // Rejecting a pending review resolves the gate with false, which makes the
+                        // engine roll the file back itself; for already-settled auto-mode changes
+                        // there is no gate and the restore below does the work.
+                        var hadGate = _nativeAgentEngine.ResolveDiffReview(revertId, false);
+                        if (!hadGate)
+                        {
+                            var (ok, message) = NativeAgentEngine.RevertCheckpoint(_currentWorkspace, revertId, revertPath);
+                            PostToUi(new
+                            {
+                                type = "diffReviewResolved",
+                                changeId = revertId,
+                                relPath = revertPath,
+                                action = ok ? "reverted" : "revertFailed",
+                                message
+                            });
+                        }
+                        else
+                        {
+                            PostToUi(new { type = "diffReviewResolved", changeId = revertId, relPath = revertPath, action = "reverted" });
+                        }
+                        SendFileTree();
+                    }
+                    break;
+
+                case "listCheckpoints":
+                    PostToUi(new { type = "checkpointList", checkpoints = NativeAgentEngine.ListCheckpoints(_currentWorkspace) });
                     break;
 
                 case "readFile":
@@ -371,6 +507,10 @@ public sealed class MainForm : Form
                 case "copyAllSource":
                     CopyAllSourceToClipboard();
                     break;
+
+                case "clearKvCache":
+                    _ = ClearKvCacheAsync();
+                    break;
             }
         }
         catch (Exception ex)
@@ -407,6 +547,7 @@ public sealed class MainForm : Form
         });
         SendFileTree();
         SendChatSessions();
+        PostToUi(new { type = "checkpointList", checkpoints = NativeAgentEngine.ListCheckpoints(_currentWorkspace) });
 
         if (!string.IsNullOrWhiteSpace(_currentSessionId) && chatFile != null)
         {
@@ -455,6 +596,7 @@ public sealed class MainForm : Form
         SaveSettings(_settings);
 
         SetupWorkspaceWatcher(path);
+        CheckpointService.Prune(path);
         PostToUi(new
         {
             type = "workspaceChanged",
@@ -809,7 +951,9 @@ public sealed class MainForm : Form
             foreach (var dir in Directory.GetDirectories(current).OrderBy(Path.GetFileName))
             {
                 var name = Path.GetFileName(dir);
-                if (name is ".git" or "node_modules" or "bin" or "obj" or ".vs" or ".qwen" or "__pycache__" or "dist" or "build" or ".next")
+                // Reuse the shared ignore list (.qwenstudio checkpoints, monaco, TestResults, ...)
+                // plus build-output dirs that only make sense to exclude from clipboard copies.
+                if (name is "dist" or "build" || IsIgnoredPath(dir))
                     continue;
 
                 CollectSourceFiles(dir, output, depth + 1);
@@ -890,8 +1034,41 @@ public sealed class MainForm : Form
                 return;
             }
 
+            var changeId = CheckpointService.NewChangeId();
+            var pre = _settings.AutoCheckpoint && File.Exists(fullPath)
+                ? CheckpointService.CaptureBeforeWrite(_currentWorkspace, fullPath, changeId, "user_edit")
+                : new PreImage(false, false, 0, null);
+
             File.WriteAllText(fullPath, content, new UTF8Encoding(false));
             PostToUi(new { type = "fileSaved", path });
+
+            // The Diff Review tray must show the user's own save as a change they can Accept or
+            // Revert too — otherwise a manual edit that breaks the build is the one change with
+            // no undo. The pre-image is taken *after* the write succeeds, from the snapshot copy.
+            if (_settings.AutoCheckpoint && pre.Captured)
+            {
+                var relPath = CheckpointService.ToRelative(_currentWorkspace, fullPath);
+                CheckpointService.RecordChange(_currentWorkspace, changeId, fullPath, pre, content.Length, "user_edit");
+                PostToUi(new
+                {
+                    type = "diffReview",
+                    changeId,
+                    path = fullPath,
+                    relPath,
+                    name = Path.GetFileName(fullPath),
+                    tool = "user_edit",
+                    created = false,
+                    restorable = true,
+                    bytesBefore = pre.Bytes,
+                    bytesAfter = content.Length,
+                    createdAt = DateTime.Now.ToString("HH:mm:ss"),
+                    requiresReview = false,
+                    before = CheckpointService.ReadSnapshotText(_currentWorkspace, changeId,
+                        new CheckpointEntry(relPath, true, pre.Bytes, content.Length, "user_edit", pre.SnapshotPath)),
+                    after = content,
+                    beforeAvailable = true
+                });
+            }
         }
         catch (Exception ex)
         {
@@ -1447,6 +1624,8 @@ public sealed class MainForm : Form
 
         // Keep the engine's write sandbox in step with the saved settings on every prompt.
         _nativeAgentEngine.AllowWritesOutsideWorkspace = _settings.AllowWritesOutsideWorkspace;
+        _nativeAgentEngine.AutoCheckpoint = _settings.AutoCheckpoint;
+        _nativeAgentEngine.DiffReviewMode = _settings.DiffReviewMode;
 
         await _nativeAgentEngine.RunPromptAsync(_currentWorkspace, prompt, activeProfile, _settings, images);
 
@@ -1550,6 +1729,60 @@ public sealed class MainForm : Form
             catch { }
         }
         return (null, new List<string>());
+    }
+
+    private async Task ClearKvCacheAsync()
+    {
+        try
+        {
+            var activeProfile = _settings.Providers.FirstOrDefault(p => p.Id == _settings.ActiveProviderId)
+                                ?? _settings.Providers.First();
+            var targetModel = activeProfile.IsLocal && !string.IsNullOrWhiteSpace(activeProfile.Model)
+                ? activeProfile.Model
+                : "qwen3.8-flash-next";
+
+            bool cleared = false;
+            string method = "erase";
+
+            // 1. Try instant slot erase endpoint (works when llama-server has --slot-save-path)
+            try
+            {
+                var body = new JsonObject { ["model"] = targetModel }.ToJsonString();
+                using var req = new HttpRequestMessage(HttpMethod.Post, "http://127.0.0.1:8081/slots/0?action=erase");
+                req.Content = new StringContent(body, Encoding.UTF8, "application/json");
+                using var resp = await _httpClient.SendAsync(req);
+                if (resp.IsSuccessStatusCode)
+                {
+                    cleared = true;
+                }
+            }
+            catch { }
+
+            // 2. Fallback: 1-token cache_prompt=false completion resets slot KV cache even without --slot-save-path
+            if (!cleared)
+            {
+                method = "flush";
+                var flushPayload = new JsonObject
+                {
+                    ["model"] = targetModel,
+                    ["prompt"] = " ",
+                    ["max_tokens"] = 1,
+                    ["cache_prompt"] = false
+                }.ToJsonString();
+                using var req = new HttpRequestMessage(HttpMethod.Post, "http://127.0.0.1:8081/v1/completions");
+                req.Content = new StringContent(flushPayload, Encoding.UTF8, "application/json");
+                using var resp = await _httpClient.SendAsync(req);
+                cleared = resp.IsSuccessStatusCode;
+            }
+
+            _lastKnownNPrompt = 0;
+            PostToUi(new { type = "kvCacheCleared", ok = cleared, model = targetModel, method });
+            await PollLlamaServerAsync();
+        }
+        catch (Exception ex)
+        {
+            PostToUi(new { type = "kvCacheCleared", ok = false, message = ex.Message });
+        }
     }
 
     private async Task PollLlamaServerAsync()
@@ -1825,6 +2058,20 @@ public sealed class StudioSettings
     /// current workspace. Flip to true only if you deliberately want the agent editing elsewhere.
     /// </summary>
     public bool AllowWritesOutsideWorkspace { get; set; } = false;
+
+    /// <summary>
+    /// Take a byte-for-byte pre-image of every file the agent is about to write into
+    /// .qwenstudio/checkpoints/ so it can be reverted from the Diff Review tray.
+    /// </summary>
+    public bool AutoCheckpoint { get; set; } = true;
+
+    /// <summary>
+    /// "auto"   — write immediately, show the diff, keep Revert available (default).
+    /// "review" — the agent loop blocks until the user Accepts or Reverts each write.
+    /// "off"    — no diff tray at all (implies no checkpoints).
+    /// </summary>
+    public string DiffReviewMode { get; set; } = "auto";
+
     public List<ProviderProfile> Providers { get; set; } = new();
 
     public static StudioSettings CreateDefault() => new()
@@ -1837,8 +2084,20 @@ public sealed class StudioSettings
         InFlightPruningEnabled = true,
         InFlightPruningThreshold = 40000,
         LlmRouletteEnabled = true,
+        AutoCheckpoint = true,
+        DiffReviewMode = "auto",
         Providers = new List<ProviderProfile>
         {
+            new()
+            {
+                Id = "local-qwen4-35b-a3b",
+                Name = "Local: Qwen 4 35B-A3B MoE (UD-Q4_K_XL + MTP)",
+                AuthType = "openai",
+                BaseUrl = "http://127.0.0.1:8081/v1",
+                ApiKey = "local-no-key-needed",
+                Model = "qwen4-35b-a3b",
+                IsLocal = true
+            },
             new()
             {
                 Id = "local-qwen38-flash-next",

@@ -24,7 +24,7 @@ intelligence** (LSP, completion), not agent capability.
 
 | # | Item | Category | Status |
 |---|---|---|:--:|
-| 1 | **Diff review + auto-checkpoint** — snapshot workspace to `.qwenstudio/checkpoints/` before each `write_file`/`edit_file`; render Monaco `createDiffEditor` in the center pane with Accept / Revert. ~300 LOC unlocks the entire "trust it unattended" category. | Trust | 🔲 |
+| 1 | **Diff review + auto-checkpoint** — snapshot workspace to `.qwenstudio/checkpoints/` before each `write_file`/`edit_file`; render Monaco `createDiffEditor` in the center pane with Accept / Revert. ~300 LOC unlocks the entire "trust it unattended" category. | Trust | ✅ |
 | 2 | **Fix `edit_file` multi-replace** — count matches, error out if >1 unless `replace_all: true`. | Correctness | ✅ |
 | 3 | **Make compaction engine-aware** — route `StartCompactionAsync` through `NativeAgentEngine` when `AgentEngine == "native"`. Currently shells out to the Qwen CLI unconditionally and fails if node is absent. | Bug | ✅ |
 | 4 | **Read `usage` from the SSE stream** (`stream_options: {include_usage: true}`) — replaces the `chars/4` heuristic with truth, makes the pruning threshold honest, makes auto-compact work for cloud providers. | Correctness | ✅ |
@@ -40,6 +40,41 @@ intelligence** (LSP, completion), not agent capability.
 ---
 
 ## Fix Notes
+
+### #1 — Diff review + auto-checkpoint
+
+**Backend — `CheckpointService.cs` (new).** Every `write_file` / `edit_file` is checkpointed before
+it touches disk:
+
+- Pre-image snapshotted to `.qwenstudio/checkpoints/<changeId>/files/` with a JSON manifest
+  (relPath, existedBefore, bytesBefore/After, tool, snapshot slot).
+- Multiple writes to the same file within one change merge into a single entry, so revert always
+  lands on the **original** pre-image, never an intermediate state.
+- Revert semantics: existing file → restored byte-for-byte; created file → deleted.
+- Safety: manifest `relPath` is re-contained on restore (hand-edited `../../` traversal refused);
+  binary files, files over `MaxSnapshotBytes`, and ignored paths (`bin/`, `obj/`, …) are never
+  snapshotted — revert reports "not snapshotted" instead of corrupting.
+- `Prune(keep: N)` caps checkpoint folders; `RestoreAll` reverts a whole change in one call.
+
+**Engine — `NativeAgentEngine`.** `CapturePreImage` → `FinalizeAgentWriteAsync` →
+`PostDiffReviewAsync` gates the agent loop on a `TaskCompletionSource` per change (10-minute
+safety timeout, then the write is left on disk and the tray keeps its Revert button). `Stop()`
+releases all pending gates so the loop unwinds instead of hanging. `ResolveDiffReview`,
+`RevertCheckpoint`, `AcceptCheckpoint`, `ListCheckpoints` back the UI actions.
+
+**Host — `MainForm`.** A `WebResourceRequested` filter serves `/diff-payload?change=&path=`
+directly from the checkpoint folder (the virtual-host mapping can't reach `.qwenstudio/`), so the
+WebView only fetches the two sides of a diff when the user opens one — no 10 MB of file text pushed
+per write. `acceptDiff` / `revertDiff` web-message actions resolve the gate and update the tray.
+
+**Frontend — `index.html`.** A collapsible Diff Review tray (badge count, per-file rows,
+Accept-all / Revert-all) plus a center-pane Monaco `createDiffEditor` with a unified-diff
+`<textarea>` fallback for oversized files. Handles `diffReview`, `diffReviewResolved`,
+`diffReviewTimeout`, `diffReviewReleased`, `checkpointList`.
+
+**Verified:** 23/23 in the `.smoketest/cpcheck` regression suite (capture, revert, merge,
+traversal refusal, binary/oversize/ignored skips, RestoreAll, Prune); clean build; JS syntax and
+UI-contract checks pass.
 
 ### #2 — `edit_file` silent multi-replace
 
@@ -182,7 +217,7 @@ estimated counts rather than breaking the agent loop.
 | Originality of thought | **9** |
 | Fit-for-purpose (local LLM) | **8.5** |
 | Agent loop correctness | 6 → **8** *(#2, #3, #4, #6)* |
-| Safety & trust | 2 → **5** *(#7 sandbox; still no diff/checkpoints)* |
+| Safety & trust | 2 → **7** *(#7 sandbox; #1 diff review + auto-checkpoints)* |
 | Code intelligence | **2** |
 | Editor UX | 4 → **6** *(#5 offline Monaco, #12 tree explorer)* |
 | Observability | 7 |
