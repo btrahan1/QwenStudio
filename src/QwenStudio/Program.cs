@@ -1,4 +1,4 @@
-﻿using System.IO;
+using System.IO;
 
 namespace QwenStudio;
 
@@ -34,8 +34,13 @@ internal static class Program
     }
 
     [STAThread]
-    static void Main()
+    static int Main(string[] args)
     {
+        if (args.Any(a => string.Equals(a, "--headless", StringComparison.OrdinalIgnoreCase)))
+        {
+            return HeadlessRunner.Run(args);
+        }
+
         ApplicationConfiguration.Initialize();
         Application.SetUnhandledExceptionMode(UnhandledExceptionMode.CatchException);
         AppDomain.CurrentDomain.UnhandledException += (s, e) =>
@@ -50,10 +55,12 @@ internal static class Program
         try
         {
             Application.Run(new MainForm());
+            return 0;
         }
         catch (Exception ex)
         {
             WriteCrashLog(ex.ToString());
+            return 1;
         }
     }
 }

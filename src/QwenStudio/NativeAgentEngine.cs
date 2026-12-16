@@ -1191,7 +1191,7 @@ public sealed class NativeAgentEngine : IDisposable
             try
             {
                 using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-                timeoutCts.CancelAfter(TimeSpan.FromSeconds(25));
+                timeoutCts.CancelAfter(TimeSpan.FromSeconds(activeProfile.IsLocal ? 180 : 25));
                 response = await _httpClient.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, timeoutCts.Token);
             }
             catch (Exception ex) when (!ct.IsCancellationRequested)
