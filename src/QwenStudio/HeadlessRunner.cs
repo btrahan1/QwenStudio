@@ -244,7 +244,7 @@ internal static class HeadlessRunner
                 BaseUrl = endpoint,
                 ApiKey = apiKey,
                 Model = model,
-                IsLocal = endpoint.Contains("127.0.0.1") || endpoint.Contains("localhost")
+                IsLocal = IsLocalEndpoint(endpoint)
             };
 
             var settings = new StudioSettings
@@ -282,5 +282,40 @@ internal static class HeadlessRunner
             Emit(new { type = "done", ok = false, error = ex.Message, filesWritten, toolCalls, ts = DateTimeOffset.UtcNow.ToUnixTimeSeconds() });
             return 1;
         }
+    }
+
+    /// <summary>
+    /// True when the endpoint points at loopback or a private LAN address (e.g. the RTX 5090
+    /// worker at 192.168.0.17). LAN llama-servers are local infrastructure and get the
+    /// generous 180s first-request budget instead of the 25s cloud-API timeout.
+    /// </summary>
+    private static bool IsLocalEndpoint(string url)
+    {
+        if (url.Contains("127.0.0.1", StringComparison.OrdinalIgnoreCase) ||
+            url.Contains("localhost", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        if (Uri.TryCreate(url, UriKind.Absolute, out var uri))
+        {
+            var host = uri.Host;
+            if (host.StartsWith("192.168.", StringComparison.OrdinalIgnoreCase) ||
+                host.StartsWith("10.", StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+            // 172.16.0.0/12 private range
+            var parts = host.Split('.');
+            if (host.StartsWith("172.", StringComparison.OrdinalIgnoreCase) &&
+                parts.Length >= 2 &&
+                int.TryParse(parts[1], out var second) &&
+                second >= 16 && second <= 31)
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 }
